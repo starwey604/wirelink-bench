@@ -208,6 +208,13 @@ def first_line(cmd: list[str]) -> str | None:
         return None
 
 
+def read_text(path: str) -> str | None:
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return None
+
+
 def environment(args: argparse.Namespace, scenario_file: Path) -> dict:
     cache = cmake_cache(args.build)
     cpu_model = next((l.split(":", 1)[1].strip() for l in
@@ -235,6 +242,8 @@ def environment(args: argparse.Namespace, scenario_file: Path) -> dict:
                       "sha256": hashlib.sha256(scenario_file.read_bytes()).hexdigest()},
         "argv": sys.argv[1:],
         "cpus": {"server": args.server_cpu, "client": args.client_cpu},
+        "max_cstate_latency_us": args.max_cstate_latency_us,
+        "epp": read_text("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"),
     }
 
 
@@ -258,6 +267,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
     cpus = (args.server_cpu, args.client_cpu)
     port, failures = args.base_port, 0
+    qos = hold_cpu_latency(args.max_cstate_latency_us)
     with (out / "raw.jsonl").open("w") as raw:
         for name in selected:
             for case in expand(name, specs[name], args.quick):
@@ -279,9 +289,24 @@ def cmd_run(args: argparse.Namespace) -> int:
                             result["server"].get("ok")
                         failures += not ok
                         print(f"{'ok ' if ok else 'ERR'} {label} {headline(record)}", flush=True)
+    if qos is not None:
+        os.close(qos)
     write_summary(out)
     print(f"\nresults: {out}\nsummary: {out / 'summary.md'}")
     return 1 if failures else 0
+
+
+def hold_cpu_latency(us: int | None) -> int | None:
+    """Kernel PM QoS: while the fd stays open, idle states slower than `us`
+    microseconds are not entered. Closing the fd restores the default."""
+    if us is None:
+        return None
+    try:
+        fd = os.open("/dev/cpu_dma_latency", os.O_WRONLY)
+    except OSError as error:
+        raise SystemExit(f"--max-cstate-latency-us needs write access to /dev/cpu_dma_latency: {error}")
+    os.write(fd, int(us).to_bytes(4, sys.byteorder, signed=True))
+    return fd
 
 
 def headline(rec: dict) -> str:
@@ -315,7 +340,8 @@ def write_summary(out: Path) -> None:
     specs = tomllib.loads((ROOT / manifest["scenarios"]["file"]).read_text())
     lines = [f"# wirelink-bench {manifest['run_id']}", "",
              f"- 主机：{manifest['host']['cpu']}，内核 {manifest['host']['kernel']}，"
-             f"governor `{manifest['host']['governor']}`",
+             f"governor `{manifest['host']['governor']}`，EPP `{manifest.get('epp')}`，"
+             f"C-state 延迟上限 {manifest.get('max_cstate_latency_us', '未限制')} µs",
              f"- 编译器：{manifest['compiler']}（{manifest['build_type']}）",
              f"- 绑核：server/publisher → CPU {manifest['cpus']['server']}，"
              f"client/subscriber → CPU {manifest['cpus']['client']}",
@@ -412,6 +438,8 @@ def main() -> int:
     r.add_argument("--server-cpu", type=int, default=2 if ncpu >= 6 else None)
     r.add_argument("--client-cpu", type=int, default=4 if ncpu >= 6 else None)
     r.add_argument("--base-port", type=int, default=47000)
+    r.add_argument("--max-cstate-latency-us", type=int, metavar="US",
+                   help="hold /dev/cpu_dma_latency during the run (0 = no deep C-states)")
     r.add_argument("--out", help="output directory (default results/<run-id>)")
     r.set_defaults(fn=cmd_run)
     p = sub.add_parser("report", help="rebuild summary.md from raw.jsonl")

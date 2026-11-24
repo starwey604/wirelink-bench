@@ -36,7 +36,9 @@ python3 tools/wlb.py report results/<run-id>    # 从 raw.jsonl 重建 summary.m
 每次运行写入独占目录 `results/<run-id>/`：`manifest.json`（主机、编译器、各依赖 revision 与 dirty 状态、场景文件哈希、绑核）、`raw.jsonl`（每次运行两侧的原始报告）、`summary.md`（各次中位数）。
 
 > [!TIP]
-> 计时前建议 `sudo cpupower frequency-set -g performance`，并关闭其他负载。默认把 server/publisher 绑到 CPU 2、client/subscriber 绑到 CPU 4（`--server-cpu/--client-cpu` 可改）。`powersave` 加深 C-state 会显著抬高低频场景（如 1 kHz 遥测）的唤醒延迟。
+> 计时前把 CPU 调到性能模式：KDE 电源管理滑块拉到"性能"即可（`amd-pstate-epp` 下会把 governor 和 EPP 都设为 `performance`，`manifest.json` 会记录）。默认把 server/publisher 绑到 CPU 2、client/subscriber 绑到 CPU 4（`--server-cpu/--client-cpu` 可改）。
+>
+> `--max-cstate-latency-us 0` 在运行期间通过 `/dev/cpu_dma_latency`（PM QoS，需要 `audio` 组或 root）禁止进入深度 C-state，进程结束自动恢复。它能消除低频场景（1 kHz 遥测）的唤醒抖动，但会吃掉 boost 余量，让 RPC/吞吐类场景变慢约 10–20%，所以两种口径的结果不要混在一起比较。
 
 ## 完整 west 工作区（固件阶段）
 
