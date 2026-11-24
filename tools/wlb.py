@@ -115,10 +115,77 @@ def wlb_args(case: dict, local: int, peer: int) -> list[str]:
             "--rate", str(case["rate"]), "--local", str(local), "--peer", str(peer)]
 
 
-def pinned(cpu: int | None):
-    if cpu is None:
+def read_int(path: Path) -> int | None:
+    try:
+        return int(path.read_text().strip())
+    except (OSError, ValueError):
         return None
-    return lambda: os.sched_setaffinity(0, {cpu})
+
+
+def cpu_topology() -> list[dict]:
+    """Read Linux sysfs CPU topology (physical core, L3 domain, max MHz, siblings)."""
+    base = Path("/sys/devices/system/cpu")
+    infos = []
+    for entry in sorted(base.glob("cpu[0-9]*"), key=lambda p: int(p.name[3:])):
+        cid = int(entry.name[3:])
+        online = read_int(entry / "online")
+        if online == 0:
+            continue
+        core_id = read_int(entry / "topology" / "core_id")
+        pkg_id = read_int(entry / "topology" / "physical_package_id") or 0
+        max_khz = read_int(entry / "cpufreq" / "cpuinfo_max_freq") or 0
+        l3 = None
+        for idx in sorted((entry / "cache").glob("index*")):
+            if read_int(idx / "level") == 3:
+                l3 = read_text(str(idx / "shared_cpu_list"))
+                break
+        siblings = read_text(str(entry / "topology" / "thread_siblings_list")) or str(cid)
+        infos.append({
+            "cpu": cid, "pkg": pkg_id, "core": core_id if core_id is not None else cid,
+            "l3": l3 or f"pkg{pkg_id}", "max_mhz": round(max_khz / 1000.0, 1) if max_khz else None,
+            "siblings": siblings,
+        })
+    return infos
+
+
+def pick_default_cpus(topo: list[dict]) -> tuple[int | None, int | None]:
+    """Pick two distinct physical cores sharing the same L3 domain & max frequency,
+    avoiding CPU 0 (timer/legacy IRQs). Prefer highest-frequency domain."""
+    if len(topo) < 2:
+        return None, None
+    # One logical CPU (the lowest id) per physical (pkg, core).
+    by_core: dict[tuple[int, int], dict] = {}
+    for info in topo:
+        by_core.setdefault((info["pkg"], info["core"]), info)
+    groups: dict[tuple[int, str, float], list[dict]] = {}
+    for info in by_core.values():
+        key = (info["pkg"], info["l3"], info["max_mhz"] or 0.0)
+        groups.setdefault(key, []).append(info)
+    candidates = []
+    for key, members in groups.items():
+        non_zero = [m for m in members if m["cpu"] != 0]
+        pool = non_zero if len(non_zero) >= 2 else members
+        if len(pool) >= 2:
+            # Prefer highest max_mhz, then larger pool; take highest-numbered pair
+            # (keeps away from low-numbered IRQ-heavy cores).
+            candidates.append((key[2], len(pool), pool[-2]["cpu"], pool[-1]["cpu"]))
+    if candidates:
+        candidates.sort()
+        _, _, c0, c1 = candidates[-1]
+        return c0, c1
+    cores = sorted(by_core.values(), key=lambda m: m["cpu"])
+    return (cores[-2]["cpu"], cores[-1]["cpu"]) if len(cores) >= 2 else (None, None)
+
+
+def child_setup(cpu: int | None, rt_prio: int | None):
+    if cpu is None and rt_prio is None:
+        return None
+    def _apply() -> None:
+        if cpu is not None:
+            os.sched_setaffinity(0, {cpu})
+        if rt_prio is not None:
+            os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(rt_prio))
+    return _apply
 
 
 def last_json(text: str) -> dict:
@@ -147,24 +214,27 @@ def wait_ready(proc: subprocess.Popen, timeout: float) -> None:
     raise RuntimeError(f"{proc.args[0]} did not become READY: {proc.stderr.read()}")
 
 
-def run_case(bindir: Path, impl: str, case: dict, port: int, cpus: tuple) -> dict:
+def run_case(bindir: Path, impl: str, case: dict, port: int, cpus: tuple,
+             rt_prio: int | None = None) -> dict:
     srv = [str(bindir / f"{impl}_server")] + wlb_args(case, port, port + 1)
     cli = [str(bindir / f"{impl}_client")] + wlb_args(case, port + 1, port)
     budget = 60 + case["count"] / 1000
     popen = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    srv_pre = child_setup(cpus[0], rt_prio)
+    cli_pre = child_setup(cpus[1], rt_prio)
     if case["kind"] == "telemetry":
         # Subscriber (host) first, then the publisher (device) runs to completion.
-        sub = subprocess.Popen(cli, preexec_fn=pinned(cpus[1]), **popen)
+        sub = subprocess.Popen(cli, preexec_fn=cli_pre, **popen)
         wait_ready(sub, 5)
-        pub = subprocess.run(srv, preexec_fn=pinned(cpus[0]), timeout=budget, **popen)
+        pub = subprocess.run(srv, preexec_fn=srv_pre, timeout=budget, **popen)
         sub_out, sub_err = sub.communicate(timeout=budget)
         return {"server": last_json(pub.stdout), "client": last_json(sub_out),
                 "exit": [pub.returncode, sub.returncode],
                 "stderr": (pub.stderr + sub_err)[-2000:]}
-    server = subprocess.Popen(srv, preexec_fn=pinned(cpus[0]), **popen)
+    server = subprocess.Popen(srv, preexec_fn=srv_pre, **popen)
     try:
         wait_ready(server, 5)
-        client = subprocess.run(cli, preexec_fn=pinned(cpus[1]), timeout=budget, **popen)
+        client = subprocess.run(cli, preexec_fn=cli_pre, timeout=budget, **popen)
     finally:
         server.send_signal(signal.SIGINT)
     srv_out, srv_err = server.communicate(timeout=10)
@@ -215,7 +285,8 @@ def read_text(path: str) -> str | None:
         return None
 
 
-def environment(args: argparse.Namespace, scenario_file: Path) -> dict:
+def environment(args: argparse.Namespace, scenario_file: Path,
+                cpus: tuple[int | None, int | None], topo_map: dict[int, dict]) -> dict:
     cache = cmake_cache(args.build)
     cpu_model = next((l.split(":", 1)[1].strip() for l in
                       Path("/proc/cpuinfo").read_text().splitlines()
@@ -241,10 +312,30 @@ def environment(args: argparse.Namespace, scenario_file: Path) -> dict:
         "scenarios": {"file": str(scenario_file.relative_to(ROOT)),
                       "sha256": hashlib.sha256(scenario_file.read_bytes()).hexdigest()},
         "argv": sys.argv[1:],
-        "cpus": {"server": args.server_cpu, "client": args.client_cpu},
+        "cpus": {"server": cpus[0], "client": cpus[1],
+                 "server_info": topo_map.get(cpus[0]) if cpus[0] is not None else None,
+                 "client_info": topo_map.get(cpus[1]) if cpus[1] is not None else None},
+        "rt_prio": args.rt_prio,
         "max_cstate_latency_us": args.max_cstate_latency_us,
         "epp": read_text("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"),
     }
+
+
+def warn_cpu_pair(cpus: tuple[int | None, int | None], topo_map: dict[int, dict]) -> None:
+    s, c = topo_map.get(cpus[0]), topo_map.get(cpus[1])
+    if not (s and c):
+        return
+    if s["cpu"] == c["cpu"]:
+        print(f"warning: server and client pinned to the same CPU ({s['cpu']})", file=sys.stderr)
+    elif s["pkg"] == c["pkg"] and s["core"] == c["core"]:
+        print(f"warning: server CPU {s['cpu']} and client CPU {c['cpu']} are SMT siblings "
+              f"of the same physical core {s['core']}", file=sys.stderr)
+    if s["l3"] != c["l3"]:
+        print(f"warning: server CPU {s['cpu']} (L3 {s['l3']}) and client CPU {c['cpu']} "
+              f"(L3 {c['l3']}) are on different L3/CCX domains", file=sys.stderr)
+    if s["max_mhz"] and c["max_mhz"] and abs(s["max_mhz"] - c["max_mhz"]) > 50:
+        print(f"warning: asymmetric cores: server CPU {s['cpu']} ({s['max_mhz']} MHz) vs "
+              f"client CPU {c['cpu']} ({c['max_mhz']} MHz)", file=sys.stderr)
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -258,14 +349,29 @@ def cmd_run(args: argparse.Namespace) -> int:
     if missing:
         print(f"missing executables in {bindir}: {missing}; run `tools/wlb.py build`")
         return 2
+    topo = cpu_topology()
+    topo_map = {t["cpu"]: t for t in topo}
+    auto_s, auto_c = pick_default_cpus(topo)
+    cpus = (auto_s if args.server_cpu is None else (None if args.server_cpu < 0 else args.server_cpu),
+            auto_c if args.client_cpu is None else (None if args.client_cpu < 0 else args.client_cpu))
+    warn_cpu_pair(cpus, topo_map)
+    if args.rt_prio is not None:
+        if not (1 <= args.rt_prio <= 99):
+            raise SystemExit("--rt-prio must be in 1..99")
+        # Fail fast before creating results/ if SCHED_FIFO is not permitted.
+        p = subprocess.run([sys.executable, "-c",
+                            f"import os; os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param({args.rt_prio}))"],
+                           capture_output=True, text=True)
+        if p.returncode != 0:
+            raise SystemExit(f"--rt-prio {args.rt_prio} needs RLIMIT_RTPRIO or CAP_SYS_NICE: "
+                             f"{p.stderr.strip().splitlines()[-1]}")
     run_id = dt.datetime.now().strftime("%Y%m%d-%H%M%S") + ("-quick" if args.quick else "")
     out = Path(args.out) if args.out else ROOT / "results" / run_id
     out.mkdir(parents=True, exist_ok=False)
-    manifest = environment(args, scenario_file)
+    manifest = environment(args, scenario_file, cpus, topo_map)
     manifest.update(run_id=run_id, impls=impls, repeat=args.repeat, quick=args.quick,
                     selected=selected)
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
-    cpus = (args.server_cpu, args.client_cpu)
     port, failures = args.base_port, 0
     qos = hold_cpu_latency(args.max_cstate_latency_us)
     with (out / "raw.jsonl").open("w") as raw:
@@ -279,7 +385,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                         label = (f"{name} {impl:<9} size={case['size']:<5} "
                                  f"win={case['window']:<3} rate={case['rate']:<6} rep={rep}")
                         try:
-                            result = run_case(bindir, impl, case, port, cpus)
+                            result = run_case(bindir, impl, case, port, cpus, args.rt_prio)
                         except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError) as e:
                             result = {"error": str(e)[-2000:]}
                         record = {"case": case, "impl": impl, "repeat": rep, **result}
@@ -338,13 +444,25 @@ def write_summary(out: Path) -> None:
     manifest = json.loads((out / "manifest.json").read_text())
     records = [json.loads(l) for l in (out / "raw.jsonl").read_text().splitlines() if l.strip()]
     specs = tomllib.loads((ROOT / manifest["scenarios"]["file"]).read_text())
+    cinfo = manifest["cpus"]
+    def fmt_cpu(role: str) -> str:
+        cid = cinfo.get(role)
+        info = cinfo.get(f"{role}_info")
+        if cid is None:
+            return "未绑定"
+        if info and info.get("max_mhz"):
+            return f"CPU {cid}（core {info['core']}，L3 `{info['l3']}`，{info['max_mhz']:.0f} MHz）"
+        return f"CPU {cid}"
+    sched = f"SCHED_FIFO prio={manifest['rt_prio']}" if manifest.get("rt_prio") else "SCHED_OTHER"
+    cstate = manifest.get("max_cstate_latency_us")
+    cstate_str = f"{cstate} µs" if cstate is not None else "未限制"
     lines = [f"# wirelink-bench {manifest['run_id']}", "",
              f"- 主机：{manifest['host']['cpu']}，内核 {manifest['host']['kernel']}，"
              f"governor `{manifest['host']['governor']}`，EPP `{manifest.get('epp')}`，"
-             f"C-state 延迟上限 {manifest.get('max_cstate_latency_us', '未限制')} µs",
+             f"C-state 延迟上限 {cstate_str}，调度 `{sched}`",
              f"- 编译器：{manifest['compiler']}（{manifest['build_type']}）",
-             f"- 绑核：server/publisher → CPU {manifest['cpus']['server']}，"
-             f"client/subscriber → CPU {manifest['cpus']['client']}",
+             f"- 绑核：server/publisher → {fmt_cpu('server')}，"
+             f"client/subscriber → {fmt_cpu('client')}",
              f"- 每个 case 重复 {manifest['repeat']} 次，表中为各次的**中位数**；"
              f"传输：本机 UDP loopback（各库惯用传输）",
              "- 版本：" + "，".join(
@@ -417,6 +535,18 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_cpus(_args: argparse.Namespace) -> int:
+    topo = cpu_topology()
+    s, c = pick_default_cpus(topo)
+    print(f"{'CPU':>3}  {'PKG':>3}  {'CORE':>4}  {'MAX_MHZ':>7}  {'SIBLINGS':<10}  L3_GROUP")
+    for info in topo:
+        mhz = f"{info['max_mhz']:.0f}" if info["max_mhz"] else "—"
+        tag = " <- default server" if info["cpu"] == s else (" <- default client" if info["cpu"] == c else "")
+        print(f"{info['cpu']:>3}  {info['pkg']:>3}  {info['core']:>4}  {mhz:>7}  "
+              f"{info['siblings']:<10}  {info['l3']}{tag}")
+    return 0
+
+
 # ----------------------------------------------------------------- main -----
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -434,9 +564,12 @@ def main() -> int:
     r.add_argument("--impls", help=f"comma list (default {','.join(IMPLS)})")
     r.add_argument("--repeat", type=int, default=3)
     r.add_argument("--quick", action="store_true", help="10x smaller counts (smoke)")
-    ncpu = os.cpu_count() or 1
-    r.add_argument("--server-cpu", type=int, default=2 if ncpu >= 6 else None)
-    r.add_argument("--client-cpu", type=int, default=4 if ncpu >= 6 else None)
+    r.add_argument("--server-cpu", type=int, default=None,
+                   help="CPU id for server/publisher (default: auto same-L3 pair; -1 disables)")
+    r.add_argument("--client-cpu", type=int, default=None,
+                   help="CPU id for client/subscriber (default: auto same-L3 pair; -1 disables)")
+    r.add_argument("--rt-prio", type=int, default=None, metavar="1..99",
+                   help="run server/client under Linux SCHED_FIFO at this priority")
     r.add_argument("--base-port", type=int, default=47000)
     r.add_argument("--max-cstate-latency-us", type=int, metavar="US",
                    help="hold /dev/cpu_dma_latency during the run (0 = no deep C-states)")
@@ -445,6 +578,8 @@ def main() -> int:
     p = sub.add_parser("report", help="rebuild summary.md from raw.jsonl")
     p.add_argument("dir")
     p.set_defaults(fn=cmd_report)
+    t = sub.add_parser("cpus", help="show Linux CPU topology and auto-selected pair")
+    t.set_defaults(fn=cmd_cpus)
     args = ap.parse_args()
     return args.fn(args)
 
