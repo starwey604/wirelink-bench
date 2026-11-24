@@ -13,13 +13,16 @@ static inline int wlb_wl_submit_result(wl_err_t error) {
   return WLB_SUBMIT_ERROR;
 }
 
-/* step; block in wait only when the step made no observable progress. */
+static inline wl_time_ms_t wlb_wl_clock_now(void *user_data) {
+  (void)user_data;
+  return wlb_now_ms();
+}
+
+/* The default owner loop: wl_node_poll waits (returning at once when the node
+ * is already runnable, e.g. a call was just submitted) and then steps once. */
 static inline int wlb_wl_poll(wl_node_t *node, int timeout_ms) {
-  const uint64_t before = wlb_events();
-  if (wl_node_step(node, wlb_now_ms()) != WL_OK) return -1;
-  if (timeout_ms <= 0 || wlb_events() != before) return 0;
-  if (wl_node_wait(node, wlb_now_ms(), (uint32_t)timeout_ms) != WL_OK) return -1;
-  return wl_node_step(node, wlb_now_ms()) == WL_OK ? 0 : -1;
+  const wl_clock_t clock = {wlb_wl_clock_now, NULL};
+  return wl_node_poll(node, clock, timeout_ms > 0 ? (uint32_t)timeout_ms : 0U) == WL_OK ? 0 : -1;
 }
 
 static inline void wlb_wl_close(wl_node_t *node) {

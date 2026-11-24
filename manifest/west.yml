@@ -35,7 +35,7 @@ manifest:
     - name: wirelink
       remote: github
       repo-path: starwey604/wirelink
-      revision: b3cf29703bda4634bdf76bb231b43f00d2a7394b
+      revision: 6636b089dacdcf8e4064af544f856950b69924ad
       path: deps/wirelink
     - name: wlc
       remote: github
