@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: Apache-2.0
+cmake_minimum_required(VERSION 3.21)
+project(wirelink_bench LANGUAGES C CXX)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+# ---- dependency locations (west puts them under deps/) -----------------------
+set(WLB_DEPS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps" CACHE PATH "west/fetch dependency directory")
+if(EXISTS "${WLB_DEPS_DIR}/wirelink/CMakeLists.txt")
+  set(_wl_default "${WLB_DEPS_DIR}/wirelink")
+else()
+  set(_wl_default "${CMAKE_CURRENT_SOURCE_DIR}/../wirelink")
+endif()
+set(WLB_WIRELINK_DIR "${_wl_default}" CACHE PATH "Wirelink source tree under test")
+set(WLB_WLC "${WLB_DEPS_DIR}/wlc/target/release/wlc" CACHE FILEPATH "WLC matching WLB_WIRELINK_DIR")
+set(WLB_NANOPB_DIR "${WLB_DEPS_DIR}/nanopb" CACHE PATH "nanopb source tree")
+set(WLB_ASIO_INCLUDE_DIR "${WLB_DEPS_DIR}/asio/asio/include" CACHE PATH "standalone Asio headers")
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+find_package(Threads REQUIRED)
+
+function(wlb_require path what hint)
+  if(NOT EXISTS "${path}")
+    message(FATAL_ERROR "${what} not found at ${path}. ${hint}")
+  endif()
+endfunction()
+set(_fetch_hint "Run `python3 tools/wlb.py fetch` (or `west update`).")
+wlb_require("${WLB_WIRELINK_DIR}/CMakeLists.txt" "Wirelink" "Set WLB_WIRELINK_DIR.")
+wlb_require("${WLB_WLC}" "WLC" "${_fetch_hint} then `cargo build --release --locked --manifest-path deps/wlc/Cargo.toml`.")
+wlb_require("${WLB_NANOPB_DIR}/pb.h" "nanopb" "${_fetch_hint}")
+wlb_require("${WLB_ASIO_INCLUDE_DIR}/asio.hpp" "Asio" "${_fetch_hint}")
+
+# ---- common target settings ------------------------------------------------
+add_library(wlb_harness STATIC harness/src/wlb.c)
+target_include_directories(wlb_harness PUBLIC harness/include)
+target_compile_definitions(wlb_harness PUBLIC _GNU_SOURCE)
+function(wlb_executable name)
+  add_executable(${name} ${ARGN})
+  target_link_libraries(${name} PRIVATE wlb_harness)
+  target_include_directories(${name} PRIVATE "${PROJECT_SOURCE_DIR}/impls/common")
+  target_compile_options(${name} PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  set_target_properties(${name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+endfunction()
+target_compile_options(wlb_harness PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
+# ---- systems under test ------------------------------------------------------
+add_subdirectory(impls/raw_udp)
+add_subdirectory(impls/wirelink)
+add_subdirectory(impls/nanopb)

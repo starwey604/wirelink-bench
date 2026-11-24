@@ -1,0 +1,70 @@
+# wirelink-bench
+
+Wirelink 与同类通信库在常见应用场景下的**横向**性能对比。与主仓 `wirelink/benchmarks/`（只做自身回归）互补，独立成库、独立 west 工作区。
+
+- 方案、候选库与场景矩阵：[docs/plan.md](docs/plan.md)
+- 统一 schema 语义：[schema/README.md](schema/README.md)
+- 场景参数：[scenarios/x86.toml](scenarios/x86.toml)
+
+## 公平性口径
+
+每个库使用**自己推荐的传输、分帧与可靠层**（idiomatic）。为让以后"同一管道"对比不翻倍维护成本，所有库共用同一个 harness（[wlb.h](harness/include/wlb/wlb.h)）：
+
+- harness 负责：在途窗口、payload 生成与逐字节校验、计时、百分位、CPU 统计、JSON 报告；
+- 每个库只写 `submit / poll / publish` 三个回调和自己的传输初始化（每侧约 60–100 行）。
+
+以后要加同一管道模式，只需给某个库换一个传输初始化，测量代码不变。
+
+## 当前状态
+
+| 组 | 传输 | 已实现 | 场景 |
+| --- | --- | --- | --- |
+| x86 Linux 本机 | UDP loopback | `raw_udp`（下限）、`nanopb`（+8 B 手写信封）、`wirelink`（生成节点 + Wirelink UDP 传输） | S1–S4 |
+| ESP32-S3 ↔ 本机 | UART / USB CDC | 待做（Zephyr，固件与主机共用 harness） | — |
+
+## 快速开始（仅主机，不需要 west）
+
+```sh
+python3 tools/wlb.py fetch          # 按 manifest/west.yml 的固定 revision 拉 deps/*，并构建 WLC
+python3 tools/wlb.py build          # 默认用 deps/wirelink，否则 ../wirelink；--wirelink PATH 可覆盖
+python3 tools/wlb.py run --quick --repeat 1     # 冒烟
+python3 tools/wlb.py run                        # 完整 S1–S4，每 case 3 次
+python3 tools/wlb.py run --scenarios s1,s3 --impls raw_udp,wirelink
+python3 tools/wlb.py report results/<run-id>    # 从 raw.jsonl 重建 summary.md
+```
+
+每次运行写入独占目录 `results/<run-id>/`：`manifest.json`（主机、编译器、各依赖 revision 与 dirty 状态、场景文件哈希、绑核）、`raw.jsonl`（每次运行两侧的原始报告）、`summary.md`（各次中位数）。
+
+> [!TIP]
+> 计时前建议 `sudo cpupower frequency-set -g performance`，并关闭其他负载。默认把 server/publisher 绑到 CPU 2、client/subscriber 绑到 CPU 4（`--server-cpu/--client-cpu` 可改）。`powersave` 加深 C-state 会显著抬高低频场景（如 1 kHz 遥测）的唤醒延迟。
+
+## 完整 west 工作区（固件阶段）
+
+仓库根目录就是 west topdir，manifest 在 `manifest/`：
+
+```sh
+cd ~/codings/wirelink-bench
+west init -l manifest
+west update        # zephyr（与 wirelink 同 revision）+ hal_espressif + deps/*
+```
+
+`zephyr/`、`modules/`、`deps/` 都被 git 忽略。
+
+## 目录
+
+```text
+manifest/west.yml      依赖与版本唯一来源（west 与 tools/wlb.py fetch 共用）
+schema/                同一语义的各 IDL 版本（bench.wl / bench.proto）
+harness/               公共测量代码（C11 + POSIX）
+impls/<lib>/           每个库的 server.c（设备角色）与 client.c（主机角色）
+scenarios/x86.toml     S1–S4 参数
+tools/wlb.py           fetch / build / run / report
+results/               运行结果（不入库）
+```
+
+## 新增一个库
+
+1. 在 `manifest/west.yml` 固定其 revision（`path: deps/<lib>`）；
+2. 在 `schema/` 下写同语义的 IDL；
+3. 新建 `impls/<lib>/{server.c,client.c,CMakeLists.txt}`，用 `wlb_executable()` 生成 `<lib>_server` / `<lib>_client`；
+4. 在根 `CMakeLists.txt` `add_subdirectory`，在 `tools/wlb.py` 的 `IMPLS` 中登记。

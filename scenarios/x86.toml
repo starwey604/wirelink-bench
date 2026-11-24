@@ -1,0 +1,34 @@
+# x86 Linux 本机场景（S1–S4）。每个 case × repeat × impl 运行一次；
+# --quick 把 count / duration 缩小 10 倍，只用于冒烟。
+# 列表参数做笛卡尔积展开。
+
+[s1_rpc_latency]
+title = "S1 小 RPC 乒乓（Add，1 个在途）"
+kind = "rpc"
+window = [1]
+count = 20000
+warmup = 2000
+
+[s2_rpc_concurrency]
+title = "S2 并发 RPC 吞吐（Add，多在途）"
+kind = "rpc"
+window = [4, 16]
+count = 50000
+warmup = 5000
+
+[s3_payload_sweep]
+title = "S3 负载大小扫描（Echo，1 个在途）"
+kind = "echo"
+size = [16, 64, 256, 1024, 1900]
+window = [1]
+count = 10000
+warmup = 1000
+
+[s4_telemetry]
+title = "S4 高频遥测上行（Sample，device → host）"
+kind = "telemetry"
+size = [32, 1024]
+rate = [1000, 10000, 0]   # 0 = 尽可能快
+duration_s = 2            # count = rate × duration_s
+max_count = 200000        # rate = 0 时的样本数
+warmup = 100

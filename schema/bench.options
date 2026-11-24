@@ -1,0 +1,4 @@
+* mangle_names:M_STRIP_PACKAGE
+EchoRequest.data max_size:2000
+EchoResponse.data max_size:2000
+Sample.data max_size:2000

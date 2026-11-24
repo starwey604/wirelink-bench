@@ -1,0 +1,13 @@
+# west topdir content
+/.west/
+/zephyr/
+/modules/
+/bootloader/
+/tools/net-tools/
+/deps/
+# builds and results
+/build/
+/results/*
+!/results/README.md
+__pycache__/
+*.pyc

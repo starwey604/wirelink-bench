@@ -1,0 +1,63 @@
+# West manifest for the wirelink-bench workspace.
+#
+# The repository root is the west topdir; this directory is the manifest.
+#   git clone <url> ~/codings/wirelink-bench && cd ~/codings/wirelink-bench
+#   west init -l manifest && west update
+# Every project lands under the (git-ignored) topdir: zephyr/, modules/, deps/.
+#
+# Host-only runs do not need west: `python3 tools/wlb.py fetch` clones the
+# host dependencies below (deps/*) at exactly the same revisions.
+manifest:
+  version: "1.2"
+
+  remotes:
+    - name: zephyrproject-rtos
+      url-base: https://github.com/zephyrproject-rtos
+    - name: github
+      url-base: https://github.com
+
+  projects:
+    # Same revision as wirelink/west.yml, so firmware for every library under
+    # test is built with one Zephyr, one HAL and one toolchain.
+    - name: zephyr
+      remote: zephyrproject-rtos
+      revision: ca10f7fc7a5b5b1129823cfc57506e81bb109743
+      import:
+        name-allowlist:
+          - hal_espressif
+          - cmsis
+          - cmsis_6
+          - mbedtls
+          - picolibc
+          - nanopb
+
+    # --- Systems under test -------------------------------------------------
+    - name: wirelink
+      remote: github
+      repo-path: starwey604/wirelink
+      revision: b3cf29703bda4634bdf76bb231b43f00d2a7394b
+      path: deps/wirelink
+    - name: wlc
+      remote: github
+      repo-path: starwey604/wlc
+      revision: d7b25e4df3c4c8964e0c99992902a41cf0158eeb # = wirelink setup-wlc pin
+      path: deps/wlc
+    - name: nanopb-host
+      remote: github
+      repo-path: nanopb/nanopb
+      revision: cad3c18ef15a663e30e3e43e3a752b66378adec1 # 0.4.9.1
+      path: deps/nanopb
+    # Phase 1 (planned): libcsp, zenoh-pico, eRPC.
+    # - name: libcsp     ; repo-path: libcsp/libcsp           ; path: deps/libcsp
+    # - name: zenoh-pico ; repo-path: eclipse-zenoh/zenoh-pico ; path: deps/zenoh-pico
+    # - name: erpc       ; repo-path: EmbeddedRPC/erpc        ; path: deps/erpc
+
+    # --- Host-only support ---------------------------------------------------
+    - name: asio
+      remote: github
+      repo-path: chriskohlhoff/asio
+      revision: bbecff21a23b97c34641f0f1f08b28c91b9c77cf # = wirelink CI pin
+      path: deps/asio
+
+  self:
+    path: manifest

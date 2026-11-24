@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+// Protobuf spelling of schema/bench.wl (nanopb, later pw_rpc).
+syntax = "proto3";
+
+message AddRequest { int32 a = 1; int32 b = 2; }
+message AddResponse { int32 sum = 1; }
+message EchoRequest { bytes data = 1; }
+message EchoResponse { bytes data = 1; }
+message Sample {
+  uint32 seq = 1;
+  uint64 t_ns = 2;
+  bytes data = 3;
+}
