@@ -1,0 +1,43 @@
+# ESP32-S3 双板 UART 基准场景（S1–S4）。每个 case × repeat × impl 运行一次；
+# --quick 把 count 缩小 5 倍（至少 20），只用于冒烟。
+# 列表参数做笛卡尔积展开。
+
+bauds = [921600, 3000000]
+
+[s1_rpc_latency]
+title = "S1 小 RPC 乒乓（Add，1 个在途）"
+kind = "rpc"
+window = [1]
+count = 1000
+warmup = 100
+
+[s2_rpc_concurrency]
+title = "S2 并发 RPC 吞吐（Add，多在途）"
+kind = "rpc"
+window = [4, 8]
+count = 2000
+warmup = 200
+
+[s3_payload_sweep]
+title = "S3 负载大小扫描（Echo，1 个在途）"
+kind = "echo"
+size = [16, 64, 256, 1024, 1900]
+window = [1]
+count = 100
+warmup = 10
+
+[s4a_telemetry_32]
+title = "S4 高频遥测上行 32 B（Sample，server → client）"
+kind = "telemetry"
+size = [32]
+rate = [500, 1000, 0]   # 0 = 尽可能快
+count = 1000
+warmup = 50
+
+[s4b_telemetry_1024]
+title = "S4 高频遥测上行 1024 B（Sample，server → client）"
+kind = "telemetry"
+size = [1024]
+rate = [50, 0]          # 0 = 尽可能快
+count = 200
+warmup = 20

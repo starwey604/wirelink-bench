@@ -1,0 +1,616 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""wirelink-bench ESP32-S3 dual-board UART orchestrator.
+
+Commands:
+  build      Build firmware images for empty, raw_uart, wirelink_irq, wirelink_dma
+  footprint  Measure static Flash/RAM (S10) from built ELFs and check heap usage
+  flash      Flash one implementation onto --server-port and --client-port
+  run        Flash, execute S1-S4 UART matrix across dual boards, and write report
+  report     Rebuild summary.md from an existing results/esp32-* run directory
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import itertools
+import json
+import os
+import re
+import statistics
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+FW_DIR = ROOT / "firmware"
+DEFAULT_BUILD = ROOT / "build" / "esp32s3"
+WEST_VENV_PY = Path("/home/ww/zephyrproject/.venv/bin/python")
+WEST_BIN = Path("/home/ww/zephyrproject/.venv/bin/west")
+SDK_DIR = Path("/home/ww/zephyr-sdk-1.0.1")
+TOOL_PREFIX = SDK_DIR / "gnu" / "xtensa-espressif_esp32s3_zephyr-elf" / "bin" / "xtensa-espressif_esp32s3_zephyr-elf-"
+BOARD = "esp32s3_devkitc/esp32s3/procpu"
+
+ALL_IMPLS = ["empty", "raw_uart", "wirelink_irq", "wirelink_dma"]
+BENCH_IMPLS = ["raw_uart", "wirelink_irq", "wirelink_dma"]
+FLOOR = "raw_uart"
+IMPL_META = {
+    "empty": ("none", "空固件基线（仅作 S10 增量对照）"),
+    "raw_uart": ("UART IRQ", "无协议 / 4 B帧头 + 8 B信封 / 物理下限"),
+    "wirelink_irq": ("UART IRQ", "schema节点 / COBS+CRC16 / uart_irq"),
+    "wirelink_dma": ("UART DMA", "schema节点 / COBS+CRC16 / uart_dma"),
+}
+
+
+def zephyr_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["ZEPHYR_BASE"] = str(ROOT / "zephyr")
+    env["ZEPHYR_TOOLCHAIN_VARIANT"] = "zephyr"
+    env["ZEPHYR_SDK_INSTALL_DIR"] = str(SDK_DIR)
+    env["PATH"] = f"{WEST_BIN.parent}:{env.get('PATH', '')}"
+    return env
+
+
+def git_rev(repo: Path) -> str:
+    r = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True, capture_output=True)
+    return r.stdout.strip() if r.returncode == 0 else "unknown"
+
+
+def git_dirty(repo: Path) -> bool:
+    r = subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], text=True, capture_output=True)
+    return r.returncode == 0 and bool(r.stdout.strip())
+
+
+def resolve_wirelink(explicit: str | None) -> Path:
+    if explicit:
+        return Path(explicit).resolve()
+    sibling = ROOT.parent / "wirelink"
+    if (sibling / "zephyr" / "module.yml").exists():
+        return sibling.resolve()
+    return (ROOT / "deps" / "wirelink").resolve()
+
+
+def resolve_wlc(explicit: str | None, wirelink_dir: Path) -> Path:
+    if explicit:
+        return Path(explicit).resolve()
+    for cand in [ROOT / "deps" / "wlc" / "target" / "release" / "wlc",
+                 wirelink_dir / "wlc" / "target" / "release" / "wlc"]:
+        if cand.exists():
+            return cand.resolve()
+    raise SystemExit("wlc executable not found; pass --wlc PATH")
+
+
+def elf_path(build_root: Path, impl: str, role: str) -> Path:
+    return build_root / f"{impl}_{role}" / "zephyr" / "zephyr.elf"
+
+
+# ---------------------------------------------------------------- build -----
+def targets_for(impls: list[str], roles: list[str] | None = None) -> list[tuple[str, str]]:
+    out = []
+    for impl in impls:
+        rlist = ["server"] if impl == "empty" and roles is None else (roles or ["server", "client"])
+        for role in rlist:
+            out.append((impl, role))
+    return out
+
+
+def cmd_build(args: argparse.Namespace) -> int:
+    wirelink_dir = resolve_wirelink(args.wirelink)
+    wlc_bin = resolve_wlc(args.wlc, wirelink_dir)
+    impls = args.impls.split(",") if args.impls else ALL_IMPLS
+    roles = args.roles.split(",") if args.roles else None
+    env = zephyr_env()
+    for impl, role in targets_for(impls, roles):
+        if impl not in IMPL_META or role not in {"server", "client"}:
+            raise SystemExit(f"invalid target: {impl}_{role}")
+        bdir = args.build / f"{impl}_{role}"
+        dtc_files = ["boards/esp32s3_devkitc_esp32s3_procpu.overlay"]
+        if impl == "wirelink_dma":
+            dtc_files.append("overlays/uart_dma.overlay")
+        cmd = [
+            str(WEST_BIN), "build",
+            "-b", BOARD,
+            "-d", str(bdir),
+            "-s", str(FW_DIR),
+        ]
+        if args.pristine:
+            cmd += ["-p", "always"]
+        cmd += [
+            "--",
+            f"-DWLB_WIRELINK_DIR={wirelink_dir}",
+            f"-DWIRELINK_WLC_EXECUTABLE={wlc_bin}",
+            f"-DOVERLAY_CONFIG=conf/{impl}.conf",
+            f"-DCONFIG_WLB_FW_ROLE_{role.upper()}=y",
+            f"-DDTC_OVERLAY_FILE={';'.join(dtc_files)}",
+        ]
+        print(f"=== building {impl}_{role} ===")
+        subprocess.run(cmd, env=env, cwd=ROOT, check=True)
+    return 0
+
+
+# ------------------------------------------------------------ footprint -----
+def measure_elf(elf: Path) -> dict:
+    size_bin = Path(f"{TOOL_PREFIX}size")
+    nm_bin = Path(f"{TOOL_PREFIX}nm")
+    out = subprocess.check_output([str(size_bin), "-A", str(elf)], text=True)
+    sections: dict[str, int] = {}
+    for line in out.splitlines():
+        m = re.match(r"^(\.\S+|total)\s+(\d+)", line.strip())
+        if m:
+            sections[m.group(1)] = int(m.group(2))
+    rom_keys = [".text", ".flash.rodata", ".flash.rodata_end", "initlevel", "device_area",
+                "device_api_area", ".iram0.vectors", ".iram0.text", ".loader.text",
+                ".dram0.data", ".loader.data", "sw_isr_table"]
+    ram_keys = [".dram0.data", ".loader.data", "sw_isr_table", "device_states",
+                "k_heap_area", ".dram0.bss", ".dram0.noinit"]
+    rom_bytes = sum(sections.get(k, 0) for k in rom_keys)
+    ram_bytes = sum(sections.get(k, 0) for k in ram_keys)
+    iram_bytes = sections.get(".iram0.text", 0) + sections.get(".iram0.vectors", 0) + sections.get(".loader.text", 0)
+
+    build_dir = elf.parent.parent
+    archives = [p for p in [build_dir / "app" / "libapp.a",
+                            build_dir / "modules" / "wirelink" / "libwirelink.a"] if p.exists()]
+    heap_syms = set()
+    if archives:
+        nm_out = subprocess.check_output([str(nm_bin), "-u", *[str(a) for a in archives]], text=True)
+        heap_re = re.compile(r"\b(malloc|calloc|realloc|free|k_malloc|k_free|k_heap_alloc|k_aligned_alloc)\b")
+        for line in nm_out.splitlines():
+            parts = line.split()
+            if parts and heap_re.fullmatch(parts[-1]):
+                heap_syms.add(parts[-1])
+    return {
+        "elf": str(elf),
+        "sha256": hashlib.sha256(elf.read_bytes()).hexdigest()[:12],
+        "rom_bytes": rom_bytes,
+        "ram_bytes": ram_bytes,
+        "flash_text": sections.get(".text", 0),
+        "flash_rodata": sections.get(".flash.rodata", 0),
+        "iram_text": iram_bytes,
+        "dram_data": sections.get(".dram0.data", 0),
+        "dram_bss": sections.get(".dram0.bss", 0),
+        "noinit": sections.get(".dram0.noinit", 0),
+        "heap_symbols": sorted(heap_syms),
+    }
+
+
+def collect_footprint(build_root: Path, impls: list[str] | None = None) -> dict:
+    selected = impls or ALL_IMPLS
+    entries: dict[str, dict] = {}
+    for impl, role in targets_for(selected):
+        elf = elf_path(build_root, impl, role)
+        if elf.exists():
+            entries[f"{impl}_{role}"] = measure_elf(elf)
+    base = entries.get("empty_server")
+    for name, info in entries.items():
+        if base is not None:
+            info["rom_delta"] = info["rom_bytes"] - base["rom_bytes"]
+            info["ram_delta"] = info["ram_bytes"] - base["ram_bytes"]
+    return entries
+
+
+def format_footprint_md(entries: dict[str, dict]) -> str:
+    lines = [
+        "| 目标 | Flash/ROM (B) | Δ ROM (B) | 静态 RAM (B) | Δ RAM (B) | `.text` | `.iram0.text` | `.dram0.bss` | 堆符号 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---|",
+    ]
+    for name, e in entries.items():
+        d_rom = f"{e['rom_delta']:+d}" if "rom_delta" in e else "—"
+        d_ram = f"{e['ram_delta']:+d}" if "ram_delta" in e else "—"
+        heap = ",".join(e["heap_symbols"]) if e["heap_symbols"] else "0（零堆）"
+        lines.append(
+            f"| `{name}` | {e['rom_bytes']:,} | {d_rom} | {e['ram_bytes']:,} | {d_ram} | "
+            f"{e['flash_text']:,} | {e['iram_text']:,} | {e['dram_bss']:,} | {heap} |"
+        )
+    return "\n".join(lines)
+
+
+def cmd_footprint(args: argparse.Namespace) -> int:
+    entries = collect_footprint(args.build)
+    if not entries:
+        raise SystemExit(f"no built ELFs under {args.build}; run build first")
+    print(format_footprint_md(entries))
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(entries, indent=2) + "\n")
+    return 0
+
+
+# ---------------------------------------------------------------- flash -----
+def ensure_serial_python() -> None:
+    try:
+        import serial  # noqa: F401
+        return
+    except ImportError:
+        if WEST_VENV_PY.exists() and Path(sys.executable).resolve() != WEST_VENV_PY.resolve():
+            os.execv(str(WEST_VENV_PY), [str(WEST_VENV_PY), __file__, *sys.argv[1:]])
+        raise SystemExit("pyserial required; use /home/ww/zephyrproject/.venv/bin/python")
+
+
+def flash_one(build_root: Path, impl: str, role: str, port: str) -> None:
+    bdir = build_root / f"{impl}_{role}"
+    if not bdir.exists():
+        raise SystemExit(f"missing build directory {bdir}; run build first")
+    print(f"=== flashing {impl}_{role} -> {port} ===")
+    subprocess.run(
+        [str(WEST_BIN), "flash", "-d", str(bdir), "--esp-device", port],
+        env=zephyr_env(),
+        cwd=ROOT,
+        check=True,
+    )
+
+
+def cmd_flash(args: argparse.Namespace) -> int:
+    flash_one(args.build, args.impl, "server", args.server_port)
+    flash_one(args.build, args.impl, "client", args.client_port)
+    return 0
+
+
+# ------------------------------------------------------------------ run -----
+def open_console(port: str, baud: int = 115200):
+    import serial
+    ser = serial.Serial(port, baud, timeout=0.2)
+    return ser
+
+
+def reset_usb_serial_jtag(port: str, expect_role: str, expect_impl: str, timeout_s: float = 8.0):
+    import serial
+    deadline = time.monotonic() + timeout_s
+    # Hard reset via Espressif USB-Serial/JTAG RTS(EN)/DTR(GPIO0)
+    with serial.Serial(port, 115200, timeout=0.2) as ser:
+        ser.dtr = False
+        ser.rts = True
+        time.sleep(0.1)
+        ser.rts = False
+    # Reopen after USB re-enumeration if needed
+    while time.monotonic() < deadline:
+        try:
+            ser = serial.Serial(port, 115200, timeout=0.2)
+            break
+        except (serial.SerialException, OSError):
+            time.sleep(0.15)
+    else:
+        raise RuntimeError(f"{port} did not re-enumerate after reset")
+
+    buf = bytearray()
+    while time.monotonic() < deadline:
+        chunk = ser.readline()
+        if chunk:
+            line = chunk.decode("utf-8", errors="replace").strip()
+            if line.startswith("WLB_READY "):
+                if f"role={expect_role}" not in line or f"impl={expect_impl}" not in line:
+                    ser.close()
+                    raise RuntimeError(f"{port} mismatch: got {line!r}, expected {expect_impl}_{expect_role}")
+                return ser
+        else:
+            buf.clear()
+    ser.close()
+    raise RuntimeError(f"{port} timed out waiting for WLB_READY ({expect_impl}_{expect_role})")
+
+
+def read_until_prefix(ser, prefix: str, timeout_s: float) -> str:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        raw = ser.readline()
+        if not raw:
+            continue
+        line = raw.decode("utf-8", errors="replace").strip()
+        if line.startswith(prefix):
+            return line
+        if line.startswith("WLB_ERR ") or line.startswith("WLB_FATAL "):
+            raise RuntimeError(f"board error: {line}")
+    raise RuntimeError(f"timeout waiting for {prefix!r}")
+
+
+def read_json_and_idle(ser, timeout_s: float) -> dict:
+    deadline = time.monotonic() + timeout_s
+    report = None
+    while time.monotonic() < deadline:
+        raw = ser.readline()
+        if not raw:
+            continue
+        line = raw.decode("utf-8", errors="replace").strip()
+        if line.startswith("{"):
+            report = json.loads(line)
+        elif line == "WLB_IDLE":
+            if report is None:
+                raise RuntimeError("received WLB_IDLE without JSON report")
+            return report
+        elif line.startswith("WLB_ERR ") or line.startswith("WLB_FATAL "):
+            raise RuntimeError(f"board error: {line}")
+    raise RuntimeError("timeout waiting for JSON + WLB_IDLE")
+
+
+def expand_cases(cfg: dict, bauds_override: list[int] | None, only: set[str] | None, quick: bool) -> list[dict]:
+    bauds = bauds_override or cfg.get("bauds", [921600, 3000000])
+    cases = []
+    for sid, sc in cfg.items():
+        if not isinstance(sc, dict):
+            continue
+        if only and sid not in only and sid.split("_", 1)[0] not in only:
+            continue
+        sizes = sc.get("size", [16])
+        windows = sc.get("window", [1])
+        rates = sc.get("rate", [0])
+        for baud, sz, win, rate in itertools.product(bauds, sizes, windows, rates):
+            count = int(sc["count"])
+            warmup = int(sc["warmup"])
+            if quick:
+                count = max(20, count // 5)
+                warmup = max(5, warmup // 5)
+            cases.append({
+                "scenario_id": sid,
+                "title": sc["title"],
+                "baud": int(baud),
+                "kind": sc["kind"],
+                "size": int(sz),
+                "window": int(win),
+                "count": count,
+                "warmup": warmup,
+                "rate_hz": int(rate),
+            })
+    return cases
+
+
+def run_pair(server_ser, client_ser, impl: str, case: dict, timeout_ms: int) -> tuple[dict, dict]:
+    cmd = (
+        f"RUN {case['baud']} {case['kind']} {case['size']} {case['window']} "
+        f"{case['count']} {case['warmup']} {case['rate_hz']} {timeout_ms}\n"
+    ).encode()
+    case_timeout_s = max(15.0, (case["count"] + case["warmup"]) * 0.08 + 10.0)
+    if case["kind"] == "telemetry":
+        client_ser.reset_input_buffer()
+        server_ser.reset_input_buffer()
+        client_ser.write(cmd)
+        read_until_prefix(client_ser, "READY", 5.0)
+        server_ser.write(cmd)
+        server_rep = read_json_and_idle(server_ser, case_timeout_s)
+        client_rep = read_json_and_idle(client_ser, case_timeout_s)
+        return server_rep, client_rep
+
+    server_ser.reset_input_buffer()
+    client_ser.reset_input_buffer()
+    server_ser.write(cmd)
+    read_until_prefix(server_ser, "READY", 5.0)
+    client_ser.write(cmd)
+    client_rep = read_json_and_idle(client_ser, case_timeout_s)
+    server_ser.write(b"STOP\n")
+    server_rep = read_json_and_idle(server_ser, 5.0)
+    return server_rep, client_rep
+
+
+# --------------------------------------------------------------- report -----
+def med(xs: list[float]) -> float:
+    return statistics.median(xs) if xs else 0.0
+
+
+def fmt_lat(r: dict) -> str:
+    l = r.get("lat_us", {})
+    return f"{med([l.get('p50', 0)]):.1f} / {med([l.get('p99', 0)]):.1f} / {med([l.get('max', 0)]):.1f}"
+
+
+def write_summary(run_dir: Path, manifest: dict, records: list[dict], footprint: dict) -> None:
+    by_key: dict[tuple, list[tuple[dict, dict]]] = {}
+    for rec in records:
+        c = rec["case"]
+        key = (c["scenario_id"], c["baud"], c["size"], c["window"], c["rate_hz"], rec["impl"])
+        by_key.setdefault(key, []).append((rec["server"], rec["client"]))
+
+    lines = [
+        f"# wirelink-bench ESP32-S3 UART 结果（`{run_dir.name}`）\n",
+        f"- 时间：{manifest['timestamp']}",
+        f"- 板卡：`{manifest['board']}`，硬件接线：`UART1 TX(GPIO17) <-> RX(GPIO18)`，Console：`USB Serial/JTAG`",
+        f"- Zephyr：`{manifest['zephyr_rev'][:12]}`（dirty={manifest['zephyr_dirty']}），Wirelink：`{manifest['wirelink_rev'][:12]}`（dirty={manifest['wirelink_dirty']}）",
+        f"- 重复次数：{manifest['repeat']}（下表为各次中位数），场景文件：[{manifest['scenario_file']}]({manifest['scenario_file']})\n",
+    ]
+    if footprint:
+        lines += ["## S10 静态内存与堆使用\n", format_footprint_md(footprint), ""]
+
+    impls = manifest["impls"]
+    lines += [
+        "## 实现口径说明\n",
+        "| 实现 | 传输层 | 说明 |",
+        "|---|---|---|",
+        *[f"| `{im}` | {IMPL_META[im][0]} | {IMPL_META[im][1]} |" for im in impls],
+        "",
+    ]
+
+    bauds = sorted({rec["case"]["baud"] for rec in records})
+    sids = []
+    for rec in records:
+        if rec["case"]["scenario_id"] not in sids:
+            sids.append(rec["case"]["scenario_id"])
+
+    for baud in bauds:
+        lines.append(f"## 波特率 `{baud}` bps\n")
+        for sid in sids:
+            sub = [r for r in records if r["case"]["baud"] == baud and r["case"]["scenario_id"] == sid]
+            if not sub:
+                continue
+            title = sub[0]["case"]["title"]
+            kind = sub[0]["case"]["kind"]
+            lines.append(f"### {title}（`{baud}` bps）\n")
+            combos = sorted({(r["case"]["size"], r["case"]["window"], r["case"]["rate_hz"]) for r in sub})
+            if kind in ("rpc", "echo"):
+                lines += [
+                    "| 条件 | 实现 | 吞吐 (ops/s) | RTT p50/p99/max (µs) | Client CPU (µs/op) | Server CPU (µs/op) | 错误/阻塞 |",
+                    "|---|---|---:|---:|---:|---:|---|",
+                ]
+                for sz, win, rate in combos:
+                    cond = f"size={sz} B, win={win}"
+                    for im in impls:
+                        pairs = by_key.get((sid, baud, sz, win, rate, im), [])
+                        if not pairs:
+                            continue
+                        srvs = [p[0] for p in pairs]
+                        clis = [p[1] for p in pairs]
+                        ops = med([c["ops_per_s"] for c in clis])
+                        p50 = med([c["lat_us"]["p50"] for c in clis])
+                        p99 = med([c["lat_us"]["p99"] for c in clis])
+                        mx = med([c["lat_us"]["max"] for c in clis])
+                        ccpu = med([c["cpu_us_per_op"] for c in clis])
+                        scpu = med([s["cpu_us_per_op"] for s in srvs])
+                        ok = all(s.get("ok") and c.get("ok") for s, c in pairs)
+                        errs = sum(c.get("failed", 0) + c.get("timeouts", 0) + c.get("io_errors", 0) + s.get("io_errors", 0) for s, c in pairs)
+                        wb = int(med([c.get("would_block", 0) for c in clis]))
+                        flag = "" if ok else " **FAIL**"
+                        lines.append(
+                            f"| {cond} | `{im}` | {ops:,.1f} | {p50:.1f} / {p99:.1f} / {mx:.1f} | "
+                            f"{ccpu:.1f} | {scpu:.1f} | err={errs}, wb={wb}{flag} |"
+                        )
+            else:
+                lines += [
+                    "| 条件 | 实现 | 接收速率 (msg/s) | 丢包率 | 间隔 p50/p99/max (µs) | Pub CPU (µs/op) | Sub CPU (µs/op) | 状态 |",
+                    "|---|---|---:|---:|---:|---:|---:|---|",
+                ]
+                for sz, win, rate in combos:
+                    cond = f"size={sz} B, {'满速' if rate == 0 else f'{rate} Hz'}"
+                    for im in impls:
+                        pairs = by_key.get((sid, baud, sz, win, rate, im), [])
+                        if not pairs:
+                            continue
+                        srvs = [p[0] for p in pairs]
+                        clis = [p[1] for p in pairs]
+                        rrate = med([c["recv_rate"] for c in clis])
+                        loss = med([100.0 * c["lost"] / c["expected"] for c in clis])
+                        p50 = med([c["lat_us"]["p50"] for c in clis])
+                        p99 = med([c["lat_us"]["p99"] for c in clis])
+                        mx = med([c["lat_us"]["max"] for c in clis])
+                        pcpu = med([s["cpu_us_per_op"] for s in srvs])
+                        scpu = med([c["cpu_us_per_op"] for c in clis])
+                        ok = all(s.get("ok") and c.get("ok") for s, c in pairs)
+                        corrupt = sum(c.get("corrupt", 0) + c.get("io_errors", 0) for c in clis)
+                        lines.append(
+                            f"| {cond} | `{im}` | {rrate:,.1f} | {loss:.2f}% | {p50:.1f} / {p99:.1f} / {mx:.1f} | "
+                            f"{pcpu:.1f} | {scpu:.1f} | {'OK' if ok else '**FAIL**'} (corrupt={corrupt}) |"
+                        )
+            lines.append("")
+
+    (run_dir / "summary.md").write_text("\n".join(lines) + "\n")
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    ensure_serial_python()
+    wirelink_dir = resolve_wirelink(args.wirelink)
+    impls = args.impls.split(",") if args.impls else BENCH_IMPLS
+    bauds = [int(x) for x in args.bauds.split(",")] if args.bauds else None
+    only = set(args.scenarios.split(",")) if args.scenarios else None
+    sc_path = ROOT / "scenarios" / "esp32_uart.toml"
+    cases = expand_cases(tomllib.loads(sc_path.read_text()), bauds, only, args.quick)
+    if not cases:
+        raise SystemExit("no cases selected")
+
+    run_id = dt.datetime.now().strftime("esp32-%Y%m%d-%H%M%S")
+    run_dir = ROOT / "results" / run_id
+    run_dir.mkdir(parents=True, exist_ok=False)
+    footprint = collect_footprint(args.build)
+    (run_dir / "footprint.json").write_text(json.dumps(footprint, indent=2) + "\n")
+
+    manifest = {
+        "timestamp": dt.datetime.now().isoformat(),
+        "board": BOARD,
+        "impls": impls,
+        "repeat": args.repeat,
+        "scenario_file": str(sc_path.relative_to(ROOT)),
+        "zephyr_rev": git_rev(ROOT / "zephyr"),
+        "zephyr_dirty": git_dirty(ROOT / "zephyr"),
+        "wirelink_rev": git_rev(wirelink_dir),
+        "wirelink_dirty": git_dirty(wirelink_dir),
+        "bench_rev": git_rev(ROOT),
+    }
+    (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+    records: list[dict] = []
+    raw_file = (run_dir / "raw.jsonl").open("w")
+    total = len(impls) * len(cases) * args.repeat
+    idx = 0
+    all_ok = True
+    try:
+        for im in impls:
+            if not args.no_flash:
+                flash_one(args.build, im, "server", args.server_port)
+                flash_one(args.build, im, "client", args.client_port)
+            srv = reset_usb_serial_jtag(args.server_port, "server", im)
+            cli = reset_usb_serial_jtag(args.client_port, "client", im)
+            try:
+                for rep in range(args.repeat):
+                    for case in cases:
+                        idx += 1
+                        srep, crep = run_pair(srv, cli, im, case, args.timeout_ms)
+                        ok = bool(srep.get("ok") and crep.get("ok"))
+                        if not ok:
+                            all_ok = False
+                        rec = {"impl": im, "rep": rep, "case": case, "server": srep, "client": crep}
+                        records.append(rec)
+                        raw_file.write(json.dumps(rec) + "\n")
+                        raw_file.flush()
+                        tag = "ok" if ok else "FAIL"
+                        print(f"[{idx:3d}/{total}] {im:<13} {case['baud']:>7} {case['scenario_id']:<18} rep={rep} {tag}")
+            finally:
+                srv.close()
+                cli.close()
+    finally:
+        raw_file.close()
+
+    write_summary(run_dir, manifest, records, footprint)
+    print(f"\nwrote {run_dir / 'summary.md'}")
+    return 0 if all_ok else 1
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    run_dir = args.run_dir.resolve()
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    footprint = json.loads((run_dir / "footprint.json").read_text()) if (run_dir / "footprint.json").exists() else {}
+    records = [json.loads(l) for l in (run_dir / "raw.jsonl").read_text().splitlines() if l.strip()]
+    write_summary(run_dir, manifest, records, footprint)
+    print(f"wrote {run_dir / 'summary.md'}")
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="wirelink-bench ESP32-S3 UART tool")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pb = sub.add_parser("build")
+    pb.add_argument("--build", type=Path, default=DEFAULT_BUILD)
+    pb.add_argument("--wirelink", default=None)
+    pb.add_argument("--wlc", default=None)
+    pb.add_argument("--impls", default=None)
+    pb.add_argument("--roles", default=None)
+    pb.add_argument("--pristine", action="store_true")
+
+    pf = sub.add_parser("footprint")
+    pf.add_argument("--build", type=Path, default=DEFAULT_BUILD)
+    pf.add_argument("--out", type=Path, default=None)
+
+    pfl = sub.add_parser("flash")
+    pfl.add_argument("--build", type=Path, default=DEFAULT_BUILD)
+    pfl.add_argument("--impl", default="wirelink_irq")
+    pfl.add_argument("--server-port", required=True)
+    pfl.add_argument("--client-port", required=True)
+
+    pr = sub.add_parser("run")
+    pr.add_argument("--build", type=Path, default=DEFAULT_BUILD)
+    pr.add_argument("--wirelink", default=None)
+    pr.add_argument("--server-port", required=True)
+    pr.add_argument("--client-port", required=True)
+    pr.add_argument("--impls", default=None)
+    pr.add_argument("--bauds", default=None)
+    pr.add_argument("--scenarios", default=None)
+    pr.add_argument("--repeat", type=int, default=3)
+    pr.add_argument("--timeout-ms", type=int, default=2000)
+    pr.add_argument("--quick", action="store_true")
+    pr.add_argument("--no-flash", action="store_true")
+
+    prep = sub.add_parser("report")
+    prep.add_argument("run_dir", type=Path)
+
+    args = p.parse_args()
+    return {"build": cmd_build, "footprint": cmd_footprint, "flash": cmd_flash,
+            "run": cmd_run, "report": cmd_report}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

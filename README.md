@@ -20,7 +20,7 @@ Wirelink 与同类通信库在常见应用场景下的**横向**性能对比。�
 | 组 | 传输 | 已实现 | 场景 |
 | --- | --- | --- | --- |
 | x86 Linux 本机 | 各库惯用 loopback | `raw_udp`（UDP 下限）、`nanopb`（UDP + 8 B 信封）、`wirelink`（UDP + 生成节点）、`libcsp`（UDP + CSP CRC32）、`zenoh_pico`（TCP peer）、`erpc`（TCP + CRC16）、`zmq`（TCP + nanopb） | S1–S4 |
-| ESP32-S3 ↔ 本机 | UART / USB CDC | 待做（Zephyr，固件与主机共用 harness） | — |
+| ESP32-S3 双板 | UART1（921600 / 3M baud） | `empty`（基线）、`raw_uart`（UART IRQ 下限）、`wirelink_irq`、`wirelink_dma` | S10 已测，S1–S4 就绪 |
 
 ## 快速开始（仅主机，不需要 west）
 
@@ -40,17 +40,33 @@ python3 tools/wlb.py report results/<run-id>    # 从 raw.jsonl 重建 summary.m
 >
 > `--max-cstate-latency-us 0` 在运行期间通过 `/dev/cpu_dma_latency`（PM QoS，需要 `audio` 组或 root）禁止进入深度 C-state，进程结束自动恢复。它能消除低频场景（1 kHz 遥测）的唤醒抖动，但会吃掉 boost 余量，让 RPC/吞吐类场景变慢约 10–20%，所以两种口径的结果不要混在一起比较。
 
-## 完整 west 工作区（固件阶段）
+## 完整 west 工作区（ESP32-S3 固件阶段）
 
 仓库根目录就是 west topdir，manifest 在 `manifest/`：
 
 ```sh
 cd ~/codings/wirelink-bench
 west init -l manifest
-west update        # zephyr（与 wirelink 同 revision）+ hal_espressif + deps/*
+# 如使用外部 ../wirelink，可通过 project-filter 跳过重复的 deps/wirelink
+west update --narrow -o=--depth=1
+west blobs fetch hal_espressif
 ```
 
 `zephyr/`、`modules/`、`deps/` 都被 git 忽略。
+
+### 双板 UART 构建、静态占用与实测
+
+两块 `esp32s3_devkitc` 通过 `UART1` 交叉连接，各自保留板载 USB Serial/JTAG 作控制与结果回传口（`/dev/ttyACM*`）：
+
+- Server TX `GPIO17` ↔ Client RX `GPIO18`
+- Server RX `GPIO18` ↔ Client TX `GPIO17`
+- Server `GND` ↔ Client `GND`
+
+```sh
+python3 tools/wlb_esp32.py build --wirelink ../wirelink
+python3 tools/wlb_esp32.py footprint
+python3 tools/wlb_esp32.py run --server-port /dev/ttyACM0 --client-port /dev/ttyACM1 --repeat 3
+```
 
 ## 目录
 

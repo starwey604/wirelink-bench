@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: Apache-2.0
+
+mainmenu "wirelink-bench ESP32 UART firmware"
+
+choice WLB_FW_IMPL
+	prompt "Benchmark implementation"
+	default WLB_FW_IMPL_WIRELINK_IRQ
+
+config WLB_FW_IMPL_EMPTY
+	bool "Empty baseline (S10 footprint reference)"
+
+config WLB_FW_IMPL_RAW_UART
+	bool "Raw UART IRQ floor (no COBS/CRC/schema)"
+
+config WLB_FW_IMPL_WIRELINK_IRQ
+	bool "Wirelink (cobs_crc16 + wl_zephyr_uart_irq)"
+
+config WLB_FW_IMPL_WIRELINK_DMA
+	bool "Wirelink (cobs_crc16 + wl_zephyr_uart_dma)"
+
+endchoice
+
+choice WLB_FW_ROLE
+	prompt "Board role"
+	default WLB_FW_ROLE_SERVER
+
+config WLB_FW_ROLE_SERVER
+	bool "Server (responder / telemetry publisher)"
+
+config WLB_FW_ROLE_CLIENT
+	bool "Client (RPC requester / telemetry subscriber)"
+
+endchoice
+
+config WLB_FW_UART_BAUD
+	int "Default UART baud rate"
+	default 921600
+
+config WLB_FW_RX_FIFO_SIZE
+	int "UART RX staging FIFO bytes"
+	default 4096
+
+config WLB_FW_DMA_CHUNK_SIZE
+	int "UART DMA RX slot bytes"
+	default 256
+
+config WLB_FW_DMA_TIMEOUT_US
+	int "UART DMA RX idle timeout (us)"
+	default 200
+
+source "Kconfig.zephyr"
