@@ -42,7 +42,7 @@ config WLB_FW_RX_FIFO_SIZE
 
 config WLB_FW_DMA_CHUNK_SIZE
 	int "UART DMA RX slot bytes"
-	default 256
+	default 1024
 
 config WLB_FW_DMA_TIMEOUT_US
 	int "UART DMA RX idle timeout (us)"

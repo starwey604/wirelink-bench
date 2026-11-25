@@ -304,6 +304,10 @@ static int run_client(const wlb_fw_case_t *c) {
     for (uint32_t i = 0U; i < c->window; ++i) {
       if (C.slots[i].busy && now - C.slots[i].t0_ns > timeout_ns) slot_finish(i, false, true);
     }
+    if (C.timeouts + C.failed >= 3ULL) {
+      status = 1;
+      goto out;
+    }
   }
 out:;
   k_thread_runtime_stats_t cpu_end;
@@ -492,9 +496,16 @@ static int run_subscriber(const wlb_fw_case_t *c) {
 #endif /* !CONFIG_WLB_FW_ROLE_SERVER */
 
 /* ---- Console command thread ---------------------------------------------- */
-K_MSGQ_DEFINE(g_cmd_q, sizeof(wlb_fw_case_t), 1, 4);
+typedef struct {
+  bool is_baud;
+  uint32_t baud;
+  wlb_fw_case_t run;
+} wlb_fw_cmd_t;
+
+K_MSGQ_DEFINE(g_cmd_q, sizeof(wlb_fw_cmd_t), 1, 4);
 K_THREAD_STACK_DEFINE(g_console_stack, 1536);
 static struct k_thread g_console_thread;
+static uint32_t g_current_baud;
 
 static bool next_tok(char **cursor, const char **out) {
   char *s = *cursor;
@@ -543,7 +554,6 @@ static void console_thread_fn(void *a, void *b, void *c) {
   ARG_UNUSED(a);
   ARG_UNUSED(b);
   ARG_UNUSED(c);
-  console_getline_init();
   for (;;) {
     char *line = console_getline();
     if (line == NULL) continue;
@@ -556,13 +566,24 @@ static void console_thread_fn(void *a, void *b, void *c) {
       printk("WLB_PONG\n");
     } else if (strcmp(line, "STOP") == 0) {
       atomic_set(&g_stop_requested, 1);
-    } else if (strncmp(line, "RUN", 3) == 0) {
-      wlb_fw_case_t cmd;
-      if (!parse_run_line(line, &cmd)) {
-        printk("WLB_ERR bad_args\n");
+    } else if (strncmp(line, "BAUD", 4) == 0) {
+      char *p = line + 4;
+      const char *tok = NULL;
+      wlb_fw_cmd_t qcmd = {.is_baud = true};
+      if (!next_tok(&p, &tok) || !parse_u32_str(tok, &qcmd.baud) || qcmd.baud == 0U) {
+        printk("WLB_ERR bad_baud\n");
       } else {
         atomic_set(&g_stop_requested, 0);
-        if (k_msgq_put(&g_cmd_q, &cmd, K_NO_WAIT) != 0) printk("WLB_ERR busy\n");
+        if (k_msgq_put(&g_cmd_q, &qcmd, K_NO_WAIT) != 0) printk("WLB_ERR busy\n");
+      }
+    } else if (strncmp(line, "RUN", 3) == 0) {
+      wlb_fw_cmd_t qcmd = {.is_baud = false};
+      if (!parse_run_line(line, &qcmd.run)) {
+        printk("WLB_ERR bad_args\n");
+      } else {
+        qcmd.baud = qcmd.run.baud;
+        atomic_set(&g_stop_requested, 0);
+        if (k_msgq_put(&g_cmd_q, &qcmd, K_NO_WAIT) != 0) printk("WLB_ERR busy\n");
       }
     } else {
       printk("WLB_ERR unknown\n");
@@ -574,6 +595,15 @@ static void drain_uart_rx(const struct device *uart) {
   unsigned char ch;
   while (uart_poll_in(uart, &ch) == 0) {
   }
+}
+
+static void clear_uart_pending(const struct device *uart) {
+  drain_uart_rx(uart);
+  uart_irq_err_enable(uart);
+  k_busy_wait(50);
+  uart_irq_err_disable(uart);
+  (void)uart_err_check(uart);
+  drain_uart_rx(uart);
 }
 
 #endif /* !CONFIG_WLB_FW_IMPL_EMPTY */
@@ -597,28 +627,40 @@ int main(void) {
     printk("WLB_FATAL bench_uart_unavailable\n");
     return 1;
   }
+  console_getline_init();
   k_thread_create(&g_console_thread, g_console_stack, K_THREAD_STACK_SIZEOF(g_console_stack),
                   console_thread_fn, NULL, NULL, NULL, K_PRIO_PREEMPT(1), 0, K_NO_WAIT);
+  k_msleep(20);
   printk("WLB_READY role=%s impl=%s transport=%s\n", WLB_ROLE_STR, wlb_fw_impl.name,
          wlb_fw_impl.transport);
   for (;;) {
-    wlb_fw_case_t cmd;
-    if (k_msgq_get(&g_cmd_q, &cmd, K_FOREVER) != 0) continue;
+    wlb_fw_cmd_t qcmd;
+    if (k_msgq_get(&g_cmd_q, &qcmd, K_FOREVER) != 0) continue;
     atomic_set(&g_stop_requested, 0);
-    g_case_timeout_ms = cmd.timeout_ms;
-    const struct uart_config ucfg = {
-        .baudrate = cmd.baud,
-        .parity = UART_CFG_PARITY_NONE,
-        .stop_bits = UART_CFG_STOP_BITS_1,
-        .data_bits = UART_CFG_DATA_BITS_8,
-        .flow_ctrl = UART_CFG_FLOW_CTRL_NONE,
-    };
-    if (uart_configure(g_bench_uart, &ucfg) != 0) {
-      printk("WLB_ERR uart_configure\n");
-      printk("WLB_IDLE\n");
-      continue;
+    if (qcmd.is_baud || g_current_baud != qcmd.baud) {
+      const struct uart_config ucfg = {
+          .baudrate = qcmd.baud,
+          .parity = UART_CFG_PARITY_NONE,
+          .stop_bits = UART_CFG_STOP_BITS_1,
+          .data_bits = UART_CFG_DATA_BITS_8,
+          .flow_ctrl = UART_CFG_FLOW_CTRL_NONE,
+      };
+      if (uart_configure(g_bench_uart, &ucfg) != 0) {
+        printk("WLB_ERR uart_configure\n");
+        if (!qcmd.is_baud) printk("WLB_IDLE\n");
+        continue;
+      }
+      g_current_baud = qcmd.baud;
+      k_msleep(5);
+      clear_uart_pending(g_bench_uart);
+      if (qcmd.is_baud) {
+        printk("WLB_BAUD_OK %" PRIu32 "\n", qcmd.baud);
+        continue;
+      }
     }
-    drain_uart_rx(g_bench_uart);
+    const wlb_fw_case_t cmd = qcmd.run;
+    g_case_timeout_ms = cmd.timeout_ms;
+    clear_uart_pending(g_bench_uart);
     if (wlb_fw_impl.open(g_bench_uart, cmd.baud) != 0) {
       printk("WLB_ERR impl_open\n");
       printk("WLB_IDLE\n");

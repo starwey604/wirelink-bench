@@ -56,7 +56,7 @@ west blobs fetch hal_espressif
 
 ### 双板 UART 构建、静态占用与实测
 
-两块 `esp32s3_devkitc` 通过 `UART1` 交叉连接，各自保留板载 USB Serial/JTAG 作控制与结果回传口（`/dev/ttyACM*`）：
+两块 `esp32s3_devkitc` 通过 `UART1` 交叉连接，各自保留板载 `UART0`（CH343 USB 转串口 `/dev/ttyACM*`）作控制与结果回传口：
 
 - Server TX `GPIO17` ↔ Client RX `GPIO18`
 - Server RX `GPIO18` ↔ Client TX `GPIO17`

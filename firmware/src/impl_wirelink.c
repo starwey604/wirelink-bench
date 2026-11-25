@@ -161,8 +161,10 @@ static void wl_close(void) {
 
 static int step_once(void) {
   wl_err_t err = wl_node_step(&g_node.node, k_uptime_get_32());
-  if (err == WL_ERR_WOULD_BLOCK || err == WL_ERR_CORRUPT_PAYLOAD) {
-    if (err == WL_ERR_CORRUPT_PAYLOAD) ++g_corrupt_frames;
+  if (err == WL_ERR_WOULD_BLOCK || err == WL_ERR_CORRUPT_PAYLOAD ||
+      err == WL_ERR_BAD_FRAME || err == WL_ERR_COBS_DECODE || err == WL_ERR_CRC ||
+      err == WL_ERR_FRAME_TOO_LONG || err == WL_ERR_IO) {
+    if (err != WL_ERR_WOULD_BLOCK) ++g_corrupt_frames;
     err = WL_OK;
   }
   return err == WL_OK ? 0 : -1;

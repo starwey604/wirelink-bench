@@ -4,15 +4,6 @@
 	aliases {
 		bench-uart = &uart1;
 	};
-
-	chosen {
-		zephyr,console = &usb_serial;
-		zephyr,shell-uart = &usb_serial;
-	};
-};
-
-&usb_serial {
-	status = "okay";
 };
 
 &uart1 {

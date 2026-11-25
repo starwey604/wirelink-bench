@@ -224,7 +224,7 @@ def ensure_serial_python() -> None:
         import serial  # noqa: F401
         return
     except ImportError:
-        if WEST_VENV_PY.exists() and Path(sys.executable).resolve() != WEST_VENV_PY.resolve():
+        if WEST_VENV_PY.exists() and Path(sys.executable).absolute() != WEST_VENV_PY.absolute():
             os.execv(str(WEST_VENV_PY), [str(WEST_VENV_PY), __file__, *sys.argv[1:]])
         raise SystemExit("pyserial required; use /home/ww/zephyrproject/.venv/bin/python")
 
@@ -255,38 +255,47 @@ def open_console(port: str, baud: int = 115200):
     return ser
 
 
-def reset_usb_serial_jtag(port: str, expect_role: str, expect_impl: str, timeout_s: float = 8.0):
+def reset_board(port: str, expect_role: str, expect_impl: str, timeout_s: float = 8.0):
     import serial
     deadline = time.monotonic() + timeout_s
-    # Hard reset via Espressif USB-Serial/JTAG RTS(EN)/DTR(GPIO0)
-    with serial.Serial(port, 115200, timeout=0.2) as ser:
+    # Hold the handle open across the RTS(EN) pulse so UART0 bridges capture boot output
+    # immediately, while still reopening gracefully if USB Serial/JTAG re-enumerates.
+    ser = serial.Serial(port, 115200, timeout=0.2)
+    try:
+        ser.reset_input_buffer()
         ser.dtr = False
         ser.rts = True
         time.sleep(0.1)
         ser.rts = False
-    # Reopen after USB re-enumeration if needed
-    while time.monotonic() < deadline:
-        try:
-            ser = serial.Serial(port, 115200, timeout=0.2)
-            break
-        except (serial.SerialException, OSError):
-            time.sleep(0.15)
-    else:
-        raise RuntimeError(f"{port} did not re-enumerate after reset")
+    except (serial.SerialException, OSError):
+        ser.close()
+        ser = None
 
-    buf = bytearray()
     while time.monotonic() < deadline:
-        chunk = ser.readline()
+        if ser is None:
+            try:
+                ser = serial.Serial(port, 115200, timeout=0.2)
+            except (serial.SerialException, OSError):
+                time.sleep(0.15)
+                continue
+        try:
+            chunk = ser.readline()
+        except (serial.SerialException, OSError):
+            ser.close()
+            ser = None
+            time.sleep(0.15)
+            continue
         if chunk:
             line = chunk.decode("utf-8", errors="replace").strip()
             if line.startswith("WLB_READY "):
                 if f"role={expect_role}" not in line or f"impl={expect_impl}" not in line:
                     ser.close()
                     raise RuntimeError(f"{port} mismatch: got {line!r}, expected {expect_impl}_{expect_role}")
+                ser.write(b"PING\n")
+                read_until_prefix(ser, "WLB_PONG", 3.0)
                 return ser
-        else:
-            buf.clear()
-    ser.close()
+    if ser is not None:
+        ser.close()
     raise RuntimeError(f"{port} timed out waiting for WLB_READY ({expect_impl}_{expect_role})")
 
 
@@ -326,32 +335,44 @@ def read_json_and_idle(ser, timeout_s: float) -> dict:
 def expand_cases(cfg: dict, bauds_override: list[int] | None, only: set[str] | None, quick: bool) -> list[dict]:
     bauds = bauds_override or cfg.get("bauds", [921600, 3000000])
     cases = []
-    for sid, sc in cfg.items():
-        if not isinstance(sc, dict):
-            continue
-        if only and sid not in only and sid.split("_", 1)[0] not in only:
-            continue
-        sizes = sc.get("size", [16])
-        windows = sc.get("window", [1])
-        rates = sc.get("rate", [0])
-        for baud, sz, win, rate in itertools.product(bauds, sizes, windows, rates):
-            count = int(sc["count"])
-            warmup = int(sc["warmup"])
-            if quick:
-                count = max(20, count // 5)
-                warmup = max(5, warmup // 5)
-            cases.append({
-                "scenario_id": sid,
-                "title": sc["title"],
-                "baud": int(baud),
-                "kind": sc["kind"],
-                "size": int(sz),
-                "window": int(win),
-                "count": count,
-                "warmup": warmup,
-                "rate_hz": int(rate),
-            })
+    for baud in bauds:
+        for sid, sc in cfg.items():
+            if not isinstance(sc, dict):
+                continue
+            if only and sid not in only and sid.split("_", 1)[0] not in only:
+                continue
+            sizes = sc.get("size", [16])
+            windows = sc.get("window", [1])
+            rates = sc.get("rate", [0])
+            for sz, win, rate in itertools.product(sizes, windows, rates):
+                count = int(sc["count"])
+                warmup = int(sc["warmup"])
+                if quick:
+                    count = max(20, count // 5)
+                    warmup = max(5, warmup // 5)
+                cases.append({
+                    "scenario_id": sid,
+                    "title": sc["title"],
+                    "baud": int(baud),
+                    "kind": sc["kind"],
+                    "size": int(sz),
+                    "window": int(win),
+                    "count": count,
+                    "warmup": warmup,
+                    "rate_hz": int(rate),
+                })
     return cases
+
+
+def set_baud(server_ser, client_ser, baud: int) -> None:
+    cmd = f"BAUD {baud}\n".encode()
+    server_ser.reset_input_buffer()
+    client_ser.reset_input_buffer()
+    server_ser.write(cmd)
+    client_ser.write(cmd)
+    read_until_prefix(server_ser, f"WLB_BAUD_OK {baud}", 3.0)
+    read_until_prefix(client_ser, f"WLB_BAUD_OK {baud}", 3.0)
+    time.sleep(0.02)
 
 
 def run_pair(server_ser, client_ser, impl: str, case: dict, timeout_ms: int) -> tuple[dict, dict]:
@@ -401,7 +422,7 @@ def write_summary(run_dir: Path, manifest: dict, records: list[dict], footprint:
     lines = [
         f"# wirelink-bench ESP32-S3 UART 结果（`{run_dir.name}`）\n",
         f"- 时间：{manifest['timestamp']}",
-        f"- 板卡：`{manifest['board']}`，硬件接线：`UART1 TX(GPIO17) <-> RX(GPIO18)`，Console：`USB Serial/JTAG`",
+        f"- 板卡：`{manifest['board']}`，硬件接线：`UART1 TX(GPIO17) <-> RX(GPIO18)`，Console：`UART0 (115200)`",
         f"- Zephyr：`{manifest['zephyr_rev'][:12]}`（dirty={manifest['zephyr_dirty']}），Wirelink：`{manifest['wirelink_rev'][:12]}`（dirty={manifest['wirelink_dirty']}）",
         f"- 重复次数：{manifest['repeat']}（下表为各次中位数），场景文件：[{manifest['scenario_file']}]({manifest['scenario_file']})\n",
     ]
@@ -481,10 +502,11 @@ def write_summary(run_dir: Path, manifest: dict, records: list[dict], footprint:
                         pcpu = med([s["cpu_us_per_op"] for s in srvs])
                         scpu = med([c["cpu_us_per_op"] for c in clis])
                         ok = all(s.get("ok") and c.get("ok") for s, c in pairs)
-                        corrupt = sum(c.get("corrupt", 0) + c.get("io_errors", 0) for c in clis)
+                        corrupt = sum(c.get("corrupt", 0) for c in clis)
+                        io_err = sum(c.get("io_errors", 0) + s.get("io_errors", 0) for s, c in pairs)
                         lines.append(
                             f"| {cond} | `{im}` | {rrate:,.1f} | {loss:.2f}% | {p50:.1f} / {p99:.1f} / {mx:.1f} | "
-                            f"{pcpu:.1f} | {scpu:.1f} | {'OK' if ok else '**FAIL**'} (corrupt={corrupt}) |"
+                            f"{pcpu:.1f} | {scpu:.1f} | {'OK' if ok else '**FAIL**'} (corrupt={corrupt}, io_err={io_err}) |"
                         )
             lines.append("")
 
@@ -532,12 +554,16 @@ def cmd_run(args: argparse.Namespace) -> int:
             if not args.no_flash:
                 flash_one(args.build, im, "server", args.server_port)
                 flash_one(args.build, im, "client", args.client_port)
-            srv = reset_usb_serial_jtag(args.server_port, "server", im)
-            cli = reset_usb_serial_jtag(args.client_port, "client", im)
+            srv = reset_board(args.server_port, "server", im)
+            cli = reset_board(args.client_port, "client", im)
             try:
+                active_baud = None
                 for rep in range(args.repeat):
                     for case in cases:
                         idx += 1
+                        if case["baud"] != active_baud:
+                            set_baud(srv, cli, case["baud"])
+                            active_baud = case["baud"]
                         srep, crep = run_pair(srv, cli, im, case, args.timeout_ms)
                         ok = bool(srep.get("ok") and crep.get("ok"))
                         if not ok:
