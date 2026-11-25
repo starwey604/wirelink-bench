@@ -17,11 +17,10 @@ manifest:
       url-base: https://github.com
 
   projects:
-    # Same revision as wirelink/west.yml, so firmware for every library under
-    # test is built with one Zephyr, one HAL and one toolchain.
+    # Track Zephyr main during development so firmware builds against upstream.
     - name: zephyr
       remote: zephyrproject-rtos
-      revision: ca10f7fc7a5b5b1129823cfc57506e81bb109743
+      revision: main
       import:
         name-allowlist:
           - hal_espressif
