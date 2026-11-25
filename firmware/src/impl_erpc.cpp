@@ -37,7 +37,7 @@ volatile size_t g_tx_tail;
 atomic_t g_active = ATOMIC_INIT(0);
 atomic_t g_tx_irq_on = ATOMIC_INIT(0);
 
-wlb_kind_t g_kind = WLB_RPC;
+
 uint32_t g_io_errors = 0U;
 uint32_t g_tx_busy = 0U;
 uint64_t g_wire_rx_bytes = 0ULL;
@@ -217,7 +217,17 @@ erpc::BasicCodecFactory g_codec_factory;
 erpc::Crc16 g_crc16;
 std::optional<WlbZephyrUartTransport> g_transport;
 std::optional<erpc::SimpleServer> g_server;
-std::optional<erpc::ClientManager> g_client_mgr;
+/* One owner for both services. When the client is also serving Sample,
+ * let eRPC dispatch incoming one-way calls while waiting for the Add reply. */
+class OwnerClientManager final : public erpc::ClientManager {
+ public:
+  void performRequest(erpc::RequestContext &request) override {
+    if (!request.getCodec()->isStatusOk()) return;
+    if (m_server != nullptr) performNestedClientRequest(request);
+    else performClientRequest(request);
+  }
+};
+std::optional<OwnerClientManager> g_client_mgr;
 
 #if defined(CONFIG_WLB_FW_ROLE_SERVER)
 class BenchRpcHandler final : public erpcShim::BenchRpc_interface {
@@ -261,7 +271,6 @@ std::optional<erpcShim::BenchRpc_client> g_rpc_client;
 
 int erpc_fw_open(const struct device *uart, uint32_t baud, wlb_kind_t kind) {
   (void)baud;
-  g_kind = kind;
   g_uart = uart;
   g_rx_head = 0U;
   g_rx_tail = 0U;
@@ -280,14 +289,15 @@ int erpc_fw_open(const struct device *uart, uint32_t baud, wlb_kind_t kind) {
   g_transport->setCrc16(&g_crc16);
 
 #if defined(CONFIG_WLB_FW_ROLE_SERVER)
-  if (kind == WLB_TELEMETRY) {
+  if (kind == WLB_TELEMETRY || kind == WLB_MIXED) {
     g_client_mgr.emplace();
     g_client_mgr->setMessageBufferFactory(&g_msg_factory);
     g_client_mgr->setCodecFactory(&g_codec_factory);
     g_client_mgr->setTransport(&(*g_transport));
     g_client_mgr->setErrorHandler(on_client_error);
     g_tel_client.emplace(&(*g_client_mgr));
-  } else {
+  }
+  if (kind != WLB_TELEMETRY) {
     g_server.emplace();
     g_server->setTransport(&(*g_transport));
     g_server->setCodecFactory(&g_codec_factory);
@@ -296,19 +306,21 @@ int erpc_fw_open(const struct device *uart, uint32_t baud, wlb_kind_t kind) {
     g_server->addService(&(*g_rpc_service));
   }
 #else
-  if (kind == WLB_TELEMETRY) {
+  if (kind == WLB_TELEMETRY || kind == WLB_MIXED) {
     g_server.emplace();
     g_server->setTransport(&(*g_transport));
     g_server->setCodecFactory(&g_codec_factory);
     g_server->setMessageBufferFactory(&g_msg_factory);
     g_tel_service.emplace(&g_tel_handler);
     g_server->addService(&(*g_tel_service));
-  } else {
+  }
+  if (kind != WLB_TELEMETRY) {
     g_client_mgr.emplace();
     g_client_mgr->setMessageBufferFactory(&g_msg_factory);
     g_client_mgr->setCodecFactory(&g_codec_factory);
     g_client_mgr->setTransport(&(*g_transport));
     g_client_mgr->setErrorHandler(on_client_error);
+    if (kind == WLB_MIXED) g_client_mgr->setServer(&*g_server);
     g_rpc_client.emplace(&(*g_client_mgr));
   }
 #endif

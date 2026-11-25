@@ -57,6 +57,7 @@ static const char *kind_name(wlb_kind_t kind) {
   switch (kind) {
     case WLB_RPC: return "rpc";
     case WLB_ECHO: return "echo";
+    case WLB_MIXED: return "mixed";
     default: return "telemetry";
   }
 }
@@ -193,6 +194,7 @@ static struct {
   const wlb_fw_case_t *cfg;
   slot_t slots[WLB_FW_MAX_WINDOW];
   uint32_t inflight, max_inflight;
+  uint32_t samples, corrupt, next_sample;
   uint64_t done, failed, timeouts, would_block, measure_begin_ns, last_ns;
   k_thread_runtime_stats_t cpu_begin;
 } C;
@@ -266,8 +268,8 @@ static int run_client(const wlb_fw_case_t *c) {
       uint32_t slot = 0U;
       while (C.slots[slot].busy) ++slot;
       const uint32_t seq = (uint32_t)issued;
-      wlb_fw_call_t call = {.kind = c->kind, .slot = slot, .seq = seq};
-      if (c->kind == WLB_RPC) {
+      wlb_fw_call_t call = {.kind = c->kind == WLB_MIXED ? WLB_RPC : c->kind, .slot = slot, .seq = seq};
+      if (call.kind == WLB_RPC) {
         wlb_add_operands(seq, &call.a, &call.b);
       } else {
         wlb_fill(payload, c->size, seq);
@@ -316,7 +318,18 @@ out:;
   const uint64_t measured = C.done > c->warmup ? C.done - c->warmup : 0ULL;
   const uint64_t elapsed_ns = C.last_ns > C.measure_begin_ns ? C.last_ns - C.measure_begin_ns : 0ULL;
   if (C.done < total) status = 1;
+  if (c->kind == WLB_MIXED) {
+    /* Last Add stops the publisher. Drain already accepted telemetry without
+     * including the drain or console handshake in the foreground RTT. */
+    uint32_t end = wlb_now_ms() + 100U;
+    while ((int32_t)(end - wlb_now_ms()) > 0) {
+      if (wlb_fw_impl.poll(1) < 0) { status = 1; break; }
+    }
+    if (C.corrupt) status = 1;
+  }
   print_head("client", c);
+  if (c->kind == WLB_MIXED)
+    printk(",\"samples_received\":%u,\"corrupt\":%u", C.samples, C.corrupt);
   printk(",\"completed\":%" PRIu64 ",\"failed\":%" PRIu64 ",\"timeouts\":%" PRIu64
          ",\"would_block\":%" PRIu64 ",\"max_inflight\":%" PRIu32 ",\"elapsed_s\":",
          C.done, C.failed, C.timeouts, C.would_block, C.max_inflight);
@@ -327,26 +340,53 @@ out:;
   print_cpu(&C.cpu_begin, &cpu_end, measured);
   print_extra();
   printk(",\"ok\":%s}\n", (status == 0 && C.failed == 0ULL && C.timeouts == 0ULL) ? "true" : "false");
+  C.cfg = NULL;
   return status;
 }
 
 /* ---- Server -------------------------------------------------------------- */
 #else /* CONFIG_WLB_FW_ROLE_SERVER */
+static uint8_t sample_payload[WLB_FW_MAX_PAYLOAD];
+
 static int run_server(const wlb_fw_case_t *c) {
   k_thread_runtime_stats_t cpu_begin, cpu_end;
   (void)k_thread_runtime_stats_all_get(&cpu_begin);
   const uint64_t events_begin = g_events;
   printk("READY\n");
   int status = 0;
+  uint32_t sent = 0, skipped = 0;
+  uint64_t next = 0, start = 0, finish = 0;
+  const uint64_t period = c->kind == WLB_MIXED && c->rate_hz ? 1000000000ULL / c->rate_hz : 0;
   while (atomic_get(&g_stop_requested) == 0) {
-    if (wlb_fw_impl.poll(20) < 0) {
+    if (wlb_fw_impl.poll(c->kind == WLB_MIXED ? 1 : 20) < 0) {
       status = 1;
       break;
     }
+    const uint64_t served_now = g_events - events_begin;
+    if (!period || !served_now || finish) continue;
+    const uint64_t now = now_ns();
+    if (!start) start = next = now;
+    if (served_now >= (uint64_t)c->warmup + c->count) {
+      finish = now;
+      continue;
+    }
+    if (now < next) continue;
+    const uint32_t missed = (uint32_t)((now - next) / period);
+    skipped += missed;
+    next += missed * period;
+    wlb_fill(sample_payload, c->size, sent);
+    int result = wlb_fw_impl.publish(sent, now, sample_payload, c->size);
+    if (result == WLB_SUBMIT_ERROR) { status = 1; break; }
+    if (result == WLB_SUBMIT_OK) { ++sent; next += period; }
   }
   (void)k_thread_runtime_stats_all_get(&cpu_end);
   const uint64_t served = g_events - events_begin;
   print_head("server", c);
+  if (c->kind == WLB_MIXED) {
+    printk(",\"samples_sent\":%u,\"missed_slots\":%u,\"sample_rate\":", sent, skipped);
+    print_rate(sent, finish > start ? finish - start : 0);
+    if (served != (uint64_t)c->warmup + c->count || (period && !sent)) status = 1;
+  }
   printk(",\"events\":%" PRIu64, served);
   print_cpu(&cpu_begin, &cpu_end, served);
   print_extra();
@@ -356,7 +396,7 @@ static int run_server(const wlb_fw_case_t *c) {
 
 /* ---- Telemetry ----------------------------------------------------------- */
 static int run_publisher(const wlb_fw_case_t *c) {
-  static uint8_t data[WLB_FW_MAX_PAYLOAD];
+  uint8_t *data = sample_payload;
   const uint64_t total = (uint64_t)c->warmup + c->count;
   const uint64_t period_ns = c->rate_hz ? 1000000000ULL / c->rate_hz : 0ULL;
   uint64_t sent = 0ULL, would_block = 0ULL;
@@ -426,6 +466,18 @@ static struct {
 
 void wlb_on_sample(uint32_t seq, uint64_t t_ns, const uint8_t *data, size_t length) {
   (void)t_ns;
+#if !defined(CONFIG_WLB_FW_ROLE_SERVER)
+  if (C.cfg && C.cfg->kind == WLB_MIXED) {
+    ++g_events;
+    if (seq < C.next_sample || length != C.cfg->size || !wlb_check(data, length, seq)) {
+      ++C.corrupt;
+    } else {
+      C.next_sample = seq + 1U;
+      ++C.samples;
+    }
+    return;
+  }
+#endif
   const uint32_t cyc = k_cycle_get_32();
   (void)cyc;
   const uint64_t now = now_ns();
@@ -535,6 +587,7 @@ static bool parse_run_line(char *line, wlb_fw_case_t *out) {
   if (!next_tok(&p, &tok) || !parse_u32_str(tok, &out->baud) || out->baud == 0U) return false;
   if (!next_tok(&p, &tok)) return false;
   if (strcmp(tok, "rpc") == 0) out->kind = WLB_RPC;
+  else if (strcmp(tok, "mixed") == 0) out->kind = WLB_MIXED;
   else if (strcmp(tok, "echo") == 0) out->kind = WLB_ECHO;
   else if (strcmp(tok, "telemetry") == 0) out->kind = WLB_TELEMETRY;
   else return false;

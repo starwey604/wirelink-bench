@@ -264,7 +264,8 @@ static int csp_open(const struct device *uart, uint32_t baud, wlb_kind_t kind) {
   }
 #else
   {
-    const uint8_t port = (kind == WLB_TELEMETRY) ? WLB_CSP_PORT_SAMPLE : WLB_CSP_PORT_REPLY;
+    const uint8_t port = kind == WLB_MIXED ? CSP_ANY :
+        (kind == WLB_TELEMETRY ? WLB_CSP_PORT_SAMPLE : WLB_CSP_PORT_REPLY);
     memset(&g_sock, 0, sizeof(g_sock));
     g_sock.opts = CSP_SO_CONN_LESS;
     if (csp_bind(&g_sock, port) != CSP_ERR_NONE || csp_listen(&g_sock, 0) != CSP_ERR_NONE) {

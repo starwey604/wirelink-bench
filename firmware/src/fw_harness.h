@@ -16,7 +16,7 @@ extern "C" {
 #define WLB_FW_MAX_LAT_SAMPLES 4096U
 #define WLB_FW_MAX_SEEN_BITS 8192U
 
-typedef enum { WLB_RPC = 0, WLB_ECHO = 1, WLB_TELEMETRY = 2 } wlb_kind_t;
+typedef enum { WLB_RPC = 0, WLB_ECHO = 1, WLB_TELEMETRY = 2, WLB_MIXED = 3 } wlb_kind_t;
 
 typedef struct {
   uint32_t baud;

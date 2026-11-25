@@ -41,3 +41,12 @@ size = [1024]
 rate = [50, 0]          # 0 = 尽可能快
 count = 200
 warmup = 20
+
+[s6_mixed]
+title = "S6 混流（Add win=1 与 256 B Sample 共线）"
+kind = "mixed"
+size = [256]
+window = [1]
+rate = [0, 500, 1000]  # 0 is the paired idle control, not saturation
+count = 500
+warmup = 50

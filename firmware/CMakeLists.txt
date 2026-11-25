@@ -76,6 +76,7 @@ elseif(CONFIG_WLB_FW_IMPL_ERPC)
     "${_erpc_c_dir}/infra/erpc_simple_server.cpp"
     "${_erpc_c_dir}/infra/erpc_utils.cpp"
     "${_erpc_c_dir}/port/erpc_port_zephyr.cpp"
+    "${_erpc_c_dir}/port/erpc_threading_zephyr.cpp"
   )
   target_include_directories(wlb_erpc PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/erpc_config"

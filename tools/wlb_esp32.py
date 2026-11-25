@@ -270,13 +270,13 @@ def ensure_serial_python() -> None:
         raise SystemExit("pyserial required; use /home/ww/zephyrproject/.venv/bin/python")
 
 
-def flash_one(build_root: Path, impl: str, role: str, port: str) -> None:
+def flash_one(build_root: Path, impl: str, role: str, port: str, *, rebuild: bool = True) -> None:
     bdir = build_root / f"{impl}_{role}"
     if not bdir.exists():
         raise SystemExit(f"missing build directory {bdir}; run build first")
     print(f"=== flashing {impl}_{role} -> {port} ===")
     subprocess.run(
-        [str(WEST_BIN), "flash", "-d", str(bdir), "--esp-device", port],
+        [str(WEST_BIN), "flash", *([] if rebuild else ["--no-rebuild"]), "-d", str(bdir), "--esp-device", port],
         env=zephyr_env(),
         cwd=ROOT,
         check=True,
@@ -495,6 +495,34 @@ def write_summary(run_dir: Path, manifest: dict, records: list[dict], footprint:
             kind = sub[0]["case"]["kind"]
             lines.append(f"### {title}（`{baud}` bps）\n")
             combos = sorted({(r["case"]["size"], r["case"]["window"], r["case"]["rate_hz"]) for r in sub})
+            if kind == "mixed":
+                lines += [
+                    "| 实现 | 背景目标 / 实发 (Hz) | Add RTT p50 / p99 / max (µs) | 相对空载 (×) | 未发时隙 / 在途丢失 | RPC 失败 / 超时 |",
+                    "|---|---:|---:|---:|---:|---:|",
+                ]
+                for im in impls:
+                    group = [r for r in sub if r["impl"] == im]
+                    controls = {r["rep"]: r["client"]["lat_us"] for r in group if not r["case"]["rate_hz"]}
+                    for rate in sorted({r["case"]["rate_hz"] for r in group}):
+                        rows = [r for r in group if r["case"]["rate_hz"] == rate]
+                        quantiles = ("p50", "p99", "max")
+                        lat = " / ".join(f'{med([r["client"]["lat_us"][q] for r in rows]):.1f}' for q in quantiles)
+                        ratios = []
+                        for q in quantiles:
+                            paired = [r["client"]["lat_us"][q] / controls[r["rep"]][q] for r in rows
+                                      if controls.get(r["rep"], {}).get(q, 0)]
+                            ratios.append(f"{med(paired):.2f}" if len(paired) == len(rows) else "—")
+                        actual = med([r["server"]["sample_rate"] for r in rows])
+                        sent = sum(r["server"]["samples_sent"] for r in rows)
+                        lost = sent - sum(r["client"]["samples_received"] for r in rows)
+                        missed = sum(r["server"]["missed_slots"] for r in rows)
+                        failures = sum(r["client"]["failed"] for r in rows)
+                        timeouts = sum(r["client"]["timeouts"] for r in rows)
+                        loss = f"{lost}/{sent} ({lost / sent:.2%})" if sent else "—"
+                        lines.append(f"| `{im}` | {rate} / {actual:.1f} | {lat} | {' / '.join(ratios)} | "
+                                     f"{missed} / {loss} | {failures} / {timeouts} |")
+                lines.append("")
+                continue
             if kind in ("rpc", "echo"):
                 lines += [
                     "| 条件 | 实现 | 吞吐 (ops/s) | RTT p50/p99/max (µs) | Client CPU (µs/op) | Server CPU (µs/op) | 错误/阻塞 |",
@@ -585,6 +613,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "libcsp_rev": git_rev(ROOT / "deps" / "libcsp"),
         "erpc_rev": git_rev(ROOT / "deps" / "erpc"),
         "bench_rev": git_rev(ROOT),
+        "bench_dirty": git_dirty(ROOT),
     }
     (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
@@ -596,8 +625,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     try:
         for im in impls:
             if not args.no_flash:
-                flash_one(args.build, im, "server", args.server_port)
-                flash_one(args.build, im, "client", args.client_port)
+                flash_one(args.build, im, "server", args.server_port, rebuild=False)
+                flash_one(args.build, im, "client", args.client_port, rebuild=False)
             srv = reset_board(args.server_port, "server", im)
             cli = reset_board(args.client_port, "client", im)
             try:
@@ -610,6 +639,10 @@ def cmd_run(args: argparse.Namespace) -> int:
                             active_baud = case["baud"]
                         srep, crep = run_pair(srv, cli, im, case, args.timeout_ms)
                         ok = bool(srep.get("ok") and crep.get("ok"))
+                        if case["kind"] == "mixed":
+                            ok = ok and (crep["samples_received"] <= srep["samples_sent"]
+                                         and crep["lat_us"]["n"] == case["count"]
+                                         and not (crep["corrupt"] or crep["io_errors"] or srep["io_errors"]))
                         if not ok:
                             all_ok = False
                         rec = {"impl": im, "rep": rep, "case": case, "server": srep, "client": crep}
