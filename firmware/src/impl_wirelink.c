@@ -130,7 +130,7 @@ static int wl_open(const struct device *uart, uint32_t baud) {
       .rx_buffers = {{g_dma_rx[0], sizeof(g_dma_rx[0])}, {g_dma_rx[1], sizeof(g_dma_rx[1])}},
       .timeout_us = CONFIG_WLB_FW_DMA_TIMEOUT_US,
       .tx_timeout_us = SYS_FOREVER_US,
-      .wait_for_tx_idle = true,
+      .wait_for_tx_idle = false,
   };
   wl_transport_t *transport = wl_zephyr_uart_dma_transport(&g_adapter, &cfg);
 #else
@@ -138,6 +138,7 @@ static int wl_open(const struct device *uart, uint32_t baud) {
       .uart = uart,
       .fifo_storage = {g_rx_fifo, sizeof(g_rx_fifo)},
       .drain_check_ms = 1U,
+      .tx_pipeline = true,
   };
   wl_transport_t *transport = wl_zephyr_uart_irq_transport(&g_adapter, &cfg);
 #endif
