@@ -153,6 +153,9 @@ static int wl_open(const struct device *uart, uint32_t baud, wlb_kind_t kind) {
       .fifo_storage = {g_rx_fifo, sizeof(g_rx_fifo)},
       .drain_check_ms = 1U,
       .tx_pipeline = true,
+#ifdef WL_ZEPHYR_UART_IRQ_HAS_BATCH_RX_FRAMES
+      .batch_rx_frames = true,
+#endif
   };
   wl_transport_t *transport = wl_zephyr_uart_irq_transport(&g_adapter, &cfg);
 #endif

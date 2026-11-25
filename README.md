@@ -89,6 +89,8 @@ python3 tools/wlb_esp32.py run --server-port /dev/ttyACM0 --client-port /dev/tty
 
 `run` 使用已构建镜像，不在采集期间重编译；源代码或配置更改后先执行 `build`。
 
+这套板级配置在六个实现上使用同一个 UART1 RX FIFO 水位（21）和接收超时（2），TX 水位不变。支持 `batch_rx_frames` 的 Wirelink IRQ 适配器会合并未收完的长帧通知；旧版适配器仍可编译，使用原通知路径。要复现历史设置，请使用历史固件或把板级 overlay 中的 `rx-fifo-threshold` 和 `rx-timeout` 两项去掉后重建。
+
 若优先考虑 DMA 小包性能，且每块板能多留 16 KiB 片内 SRAM 给指令缓存，可在独立目录构建 32 KiB 配置。空镜像、所有协议栈及两个角色都用同一配置，S10 静态 ΔRAM 不含硬件的缓存预留。默认构建仍是 16 KiB，便于重现原基线。
 
 ```sh
