@@ -113,8 +113,9 @@ static bool tx_start_frame(size_t body_len) {
   return true;
 }
 
-static int raw_open(const struct device *uart, uint32_t baud) {
+static int raw_open(const struct device *uart, uint32_t baud, wlb_kind_t kind) {
   (void)baud;
+  (void)kind;
   g_uart = uart;
   g_rx_head = 0U;
   g_rx_tail = 0U;

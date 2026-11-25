@@ -25,6 +25,7 @@ static uint32_t g_case_timeout_ms = 2000U;
 
 uint32_t wlb_now_ms(void) { return k_uptime_get_32(); }
 uint32_t wlb_timeout_ms(void) { return g_case_timeout_ms; }
+bool wlb_stop_requested(void) { return atomic_get(&g_stop_requested) != 0; }
 uint64_t wlb_events(void) { return g_events; }
 void wlb_note_event(void) { ++g_events; }
 
@@ -661,7 +662,7 @@ int main(void) {
     const wlb_fw_case_t cmd = qcmd.run;
     g_case_timeout_ms = cmd.timeout_ms;
     clear_uart_pending(g_bench_uart);
-    if (wlb_fw_impl.open(g_bench_uart, cmd.baud) != 0) {
+    if (wlb_fw_impl.open(g_bench_uart, cmd.baud, cmd.kind) != 0) {
       printk("WLB_ERR impl_open\n");
       printk("WLB_IDLE\n");
       continue;

@@ -12,6 +12,15 @@ config WLB_FW_IMPL_EMPTY
 config WLB_FW_IMPL_RAW_UART
 	bool "Raw UART IRQ floor (no COBS/CRC/schema)"
 
+config WLB_FW_IMPL_NANOPB_COBS
+	bool "nanopb + COBS/CRC16 over UART IRQ"
+
+config WLB_FW_IMPL_LIBCSP
+	bool "libcsp v2.1 (KISS + CRC32 over UART IRQ)"
+
+config WLB_FW_IMPL_ERPC
+	bool "eRPC 1.14 (FramedTransport CRC16 over UART IRQ)"
+
 config WLB_FW_IMPL_WIRELINK_IRQ
 	bool "Wirelink (cobs_crc16 + wl_zephyr_uart_irq)"
 

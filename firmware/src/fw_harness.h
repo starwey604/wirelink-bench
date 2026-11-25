@@ -7,6 +7,10 @@
 #include <stdint.h>
 #include <zephyr/device.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define WLB_FW_MAX_PAYLOAD 2000U
 #define WLB_FW_MAX_WINDOW 64U
 #define WLB_FW_MAX_LAT_SAMPLES 4096U
@@ -47,7 +51,7 @@ enum { WLB_SUBMIT_OK = 0, WLB_SUBMIT_WOULD_BLOCK = 1, WLB_SUBMIT_ERROR = -1 };
 typedef struct {
   const char *name;
   const char *transport;
-  int (*open)(const struct device *uart, uint32_t baud);
+  int (*open)(const struct device *uart, uint32_t baud, wlb_kind_t kind);
   void (*close)(void);
   int (*submit)(const wlb_fw_call_t *call);
   int (*publish)(uint32_t seq, uint64_t t_ns, const uint8_t *data, size_t length);
@@ -59,6 +63,7 @@ extern const wlb_fw_impl_t wlb_fw_impl;
 
 uint32_t wlb_now_ms(void);
 uint32_t wlb_timeout_ms(void);
+bool wlb_stop_requested(void);
 void wlb_fill(uint8_t *data, size_t length, uint32_t seq);
 bool wlb_check(const uint8_t *data, size_t length, uint32_t seq);
 void wlb_add_operands(uint32_t seq, int32_t *a, int32_t *b);
@@ -72,5 +77,9 @@ void wlb_complete_fail(uint32_t slot, uint32_t seq);
 int wlb_slot_of(uint32_t seq);
 
 void wlb_on_sample(uint32_t seq, uint64_t t_ns, const uint8_t *data, size_t length);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* WLB_FW_HARNESS_H_ */

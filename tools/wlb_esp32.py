@@ -34,12 +34,15 @@ SDK_DIR = Path("/home/ww/zephyr-sdk-1.0.1")
 TOOL_PREFIX = SDK_DIR / "gnu" / "xtensa-espressif_esp32s3_zephyr-elf" / "bin" / "xtensa-espressif_esp32s3_zephyr-elf-"
 BOARD = "esp32s3_devkitc/esp32s3/procpu"
 
-ALL_IMPLS = ["empty", "raw_uart", "wirelink_irq", "wirelink_dma"]
-BENCH_IMPLS = ["raw_uart", "wirelink_irq", "wirelink_dma"]
+ALL_IMPLS = ["empty", "raw_uart", "nanopb_cobs", "libcsp", "erpc", "wirelink_irq", "wirelink_dma"]
+BENCH_IMPLS = ["raw_uart", "nanopb_cobs", "libcsp", "erpc", "wirelink_irq", "wirelink_dma"]
 FLOOR = "raw_uart"
 IMPL_META = {
     "empty": ("none", "空固件基线（仅作 S10 增量对照）"),
     "raw_uart": ("UART IRQ", "无协议 / 4 B帧头 + 8 B信封 / 物理下限"),
+    "nanopb_cobs": ("UART IRQ", "protobuf(nanopb) / COBS+CRC16 + 8 B信封 / UART IRQ"),
+    "libcsp": ("UART IRQ", "libcsp v2.1 / KISS+CRC32(无IDL) / UART IRQ"),
+    "erpc": ("UART IRQ", "eRPC 1.14 IDL / FramedTransport+CRC16 / UART IRQ"),
     "wirelink_irq": ("UART IRQ", "schema节点 / COBS+CRC16 / uart_irq"),
     "wirelink_dma": ("UART DMA", "schema节点 / COBS+CRC16 / uart_dma"),
 }
@@ -81,6 +84,23 @@ def resolve_wlc(explicit: str | None, wirelink_dir: Path) -> Path:
         if cand.exists():
             return cand.resolve()
     raise SystemExit("wlc executable not found; pass --wlc PATH")
+
+
+def resolve_erpcgen() -> Path:
+    cand = ROOT / "build" / "host" / "impls" / "erpc" / "wlb_erpcgen"
+    if cand.exists():
+        return cand.resolve()
+    raise SystemExit("wlb_erpcgen not found; run `python3 tools/wlb.py build --impls erpc` first")
+
+
+def resolve_nanopb_python() -> str:
+    for cand in ["/usr/bin/python3", sys.executable, str(WEST_VENV_PY)]:
+        if not cand:
+            continue
+        r = subprocess.run([cand, "-c", "import google.protobuf"], capture_output=True)
+        if r.returncode == 0:
+            return cand
+    raise SystemExit("no python interpreter with google.protobuf found for nanopb_generator.py")
 
 
 def elf_path(build_root: Path, impl: str, role: str) -> Path:
@@ -126,6 +146,10 @@ def cmd_build(args: argparse.Namespace) -> int:
             f"-DCONFIG_WLB_FW_ROLE_{role.upper()}=y",
             f"-DDTC_OVERLAY_FILE={';'.join(dtc_files)}",
         ]
+        if impl == "erpc":
+            cmd.append(f"-DWLB_ERPCGEN_EXECUTABLE={resolve_erpcgen()}")
+        elif impl == "nanopb_cobs":
+            cmd.append(f"-DWLB_NANOPB_PYTHON={resolve_nanopb_python()}")
         print(f"=== building {impl}_{role} ===")
         subprocess.run(cmd, env=env, cwd=ROOT, check=True)
     return 0
@@ -151,16 +175,33 @@ def measure_elf(elf: Path) -> dict:
     iram_bytes = sections.get(".iram0.text", 0) + sections.get(".iram0.vectors", 0) + sections.get(".loader.text", 0)
 
     build_dir = elf.parent.parent
-    archives = [p for p in [build_dir / "app" / "libapp.a",
-                            build_dir / "modules" / "wirelink" / "libwirelink.a"] if p.exists()]
+    archives: list[Path] = []
+    app_lib = build_dir / "app" / "libapp.a"
+    if app_lib.exists():
+        archives.append(app_lib)
+    archives.extend(sorted(build_dir.glob("libwlb_*.a")))
+    mods_dir = build_dir / "modules"
+    if mods_dir.exists():
+        for mod_name in ("wirelink", "nanopb", "libcsp", "erpc"):
+            mdir = mods_dir / mod_name
+            if mdir.exists():
+                archives.extend(sorted(mdir.rglob("*.a")))
+    heap_re = re.compile(r"\b(malloc|calloc|realloc|free|k_malloc|k_calloc|k_free|k_heap_alloc|k_aligned_alloc)\b")
     heap_syms = set()
     if archives:
         nm_out = subprocess.check_output([str(nm_bin), "-u", *[str(a) for a in archives]], text=True)
-        heap_re = re.compile(r"\b(malloc|calloc|realloc|free|k_malloc|k_free|k_heap_alloc|k_aligned_alloc)\b")
         for line in nm_out.splitlines():
             parts = line.split()
             if parts and heap_re.fullmatch(parts[-1]):
                 heap_syms.add(parts[-1])
+        if heap_syms:
+            elf_syms = set()
+            elf_nm = subprocess.check_output([str(nm_bin), str(elf)], text=True)
+            for line in elf_nm.splitlines():
+                parts = line.split()
+                if parts and heap_re.fullmatch(parts[-1]):
+                    elf_syms.add(parts[-1])
+            heap_syms &= elf_syms
     return {
         "elf": str(elf),
         "sha256": hashlib.sha256(elf.read_bytes()).hexdigest()[:12],
@@ -540,6 +581,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         "zephyr_dirty": git_dirty(ROOT / "zephyr"),
         "wirelink_rev": git_rev(wirelink_dir),
         "wirelink_dirty": git_dirty(wirelink_dir),
+        "nanopb_rev": git_rev(ROOT / "modules" / "lib" / "nanopb"),
+        "libcsp_rev": git_rev(ROOT / "deps" / "libcsp"),
+        "erpc_rev": git_rev(ROOT / "deps" / "erpc"),
         "bench_rev": git_rev(ROOT),
     }
     (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")

@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "fw_harness.h"
 
-static int empty_open(const struct device *uart, uint32_t baud) {
+static int empty_open(const struct device *uart, uint32_t baud, wlb_kind_t kind) {
   (void)uart;
   (void)baud;
+  (void)kind;
   return 0;
 }
 static void empty_close(void) {}

@@ -116,8 +116,9 @@ static int wl_publish(uint32_t seq, uint64_t t_ns, const uint8_t *data, size_t l
 }
 #endif
 
-static int wl_open(const struct device *uart, uint32_t baud) {
+static int wl_open(const struct device *uart, uint32_t baud, wlb_kind_t kind) {
   (void)baud;
+  (void)kind;
   g_corrupt_frames = 0U;
   g_tx_busy = 0U;
   ++g_instance_seq;

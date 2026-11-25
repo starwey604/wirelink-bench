@@ -20,7 +20,10 @@ Wirelink 与同类通信库在常见应用场景下的**横向**性能对比。�
 | 组 | 传输 | 已实现 | 场景 |
 | --- | --- | --- | --- |
 | x86 Linux 本机 | 各库惯用 loopback | `raw_udp`（UDP 下限）、`nanopb`（UDP + 8 B 信封）、`wirelink`（UDP + 生成节点）、`libcsp`（UDP + CSP CRC32）、`zenoh_pico`（TCP peer）、`erpc`（TCP + CRC16）、`zmq`（TCP + nanopb） | S1–S4 |
-| ESP32-S3 双板 | UART1（921600 / 3M baud） | `empty`（基线）、`raw_uart`（UART IRQ 下限）、`wirelink_irq`、`wirelink_dma` | S1–S4、S10 已测（Zephyr `main` + PR #127119/#127125） |
+| ESP32-S3 双板 | UART1（921600 / 3M baud） | `empty`（基线）、`raw_uart`（UART IRQ 下限）、`nanopb_cobs`、`libcsp`、`erpc`、`wirelink_irq`、`wirelink_dma` | S1–S4、S10（Zephyr `main` + PR #127119/#127125） |
+
+> [!NOTE]
+> `zenoh-pico` 暂仅保留主机端对比：1.10.2 版本的串口链路要求接入端主动响应 `zenohd` 路由器握手（`_Z_FLAG_SERIAL_ACK`），Zephyr `uart_zephyr.c` 未提供服务端应答逻辑且串口接收使用 `uart_poll_in` 忙等，同时其串口 MTU 固定为 1500 B，无法直接做双 MCU 对测。
 
 ## 快速开始（仅主机，不需要 west）
 

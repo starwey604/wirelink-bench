@@ -1,0 +1,494 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include "envelope.h"
+#include "fw_harness.h"
+
+#include <csp/csp.h>
+#include <csp/interfaces/csp_if_kiss.h>
+#include <string.h>
+#include <zephyr/drivers/uart.h>
+#include <zephyr/kernel.h>
+#include <zephyr/sys/atomic.h>
+
+enum {
+  WLB_CSP_SERVER_ADDR = 1,
+  WLB_CSP_CLIENT_ADDR = 2,
+  WLB_CSP_PORT_ADD = 10,
+  WLB_CSP_PORT_ECHO = 11,
+  WLB_CSP_PORT_SAMPLE = 12,
+  WLB_CSP_PORT_REPLY = 13,
+};
+
+#define CSP_RX_RING_SIZE 8192U
+#define CSP_TX_RING_SIZE 8192U
+
+static const struct device *g_uart;
+static struct k_sem g_rx_sem;
+static struct k_sem g_tx_space_sem;
+static struct k_sem g_rx_idle_sem;
+
+static uint8_t g_rx_ring[CSP_RX_RING_SIZE];
+static volatile size_t g_rx_head;
+static volatile size_t g_rx_tail;
+
+static uint8_t g_tx_ring[CSP_TX_RING_SIZE];
+static volatile size_t g_tx_head;
+static volatile size_t g_tx_tail;
+
+static atomic_t g_active = ATOMIC_INIT(0);
+static atomic_t g_tx_irq_on = ATOMIC_INIT(0);
+static atomic_t g_rx_in_kiss = ATOMIC_INIT(0);
+
+static bool g_csp_initialized;
+static csp_iface_t g_iface;
+static csp_kiss_interface_data_t g_kiss_data;
+static csp_socket_t g_sock;
+static bool g_sock_open;
+
+static uint32_t g_io_errors;
+static uint32_t g_tx_busy;
+static uint64_t g_wire_rx_bytes;
+static uint64_t g_wire_tx_bytes;
+static uint32_t g_base_iface_errs;
+
+K_THREAD_STACK_DEFINE(g_csp_router_stack, 2048);
+K_THREAD_STACK_DEFINE(g_csp_rx_stack, 2048);
+static struct k_thread g_csp_router_thread;
+static struct k_thread g_csp_rx_thread;
+
+static size_t rx_ring_used(void) {
+  const size_t h = g_rx_head;
+  const size_t t = g_rx_tail;
+  return h >= t ? (h - t) : (CSP_RX_RING_SIZE - t + h);
+}
+
+static size_t rx_ring_free(void) { return (CSP_RX_RING_SIZE - 1U) - rx_ring_used(); }
+
+static size_t tx_ring_used(void) {
+  const size_t h = g_tx_head;
+  const size_t t = g_tx_tail;
+  return h >= t ? (h - t) : (CSP_TX_RING_SIZE - t + h);
+}
+
+static size_t tx_ring_free(void) { return (CSP_TX_RING_SIZE - 1U) - tx_ring_used(); }
+
+static void uart_isr(const struct device *dev, void *user_data) {
+  (void)user_data;
+  bool give_rx = false;
+  bool give_tx = false;
+  for (;;) {
+    uart_irq_update(dev);
+    if (!uart_irq_is_pending(dev)) break;
+    if (uart_irq_rx_ready(dev)) {
+      uint8_t tmp[64];
+      int n;
+      while ((n = uart_fifo_read(dev, tmp, (int)sizeof(tmp))) > 0) {
+        g_wire_rx_bytes += (uint64_t)n;
+        const size_t avail = rx_ring_free();
+        if ((size_t)n > avail) {
+          ++g_io_errors;
+          n = (int)avail;
+        }
+        if (n > 0) {
+          const size_t h = g_rx_head;
+          const size_t first =
+              (CSP_RX_RING_SIZE - h) < (size_t)n ? (CSP_RX_RING_SIZE - h) : (size_t)n;
+          memcpy(g_rx_ring + h, tmp, first);
+          if ((size_t)n > first) memcpy(g_rx_ring, tmp + first, (size_t)n - first);
+          g_rx_head = (h + (size_t)n) % CSP_RX_RING_SIZE;
+          give_rx = true;
+        }
+      }
+    }
+    if (uart_irq_tx_ready(dev)) {
+      const size_t used = tx_ring_used();
+      if (used > 0U && atomic_get(&g_active) != 0) {
+        const size_t t = g_tx_tail;
+        const size_t contig = (CSP_TX_RING_SIZE - t) < used ? (CSP_TX_RING_SIZE - t) : used;
+        const int sent = uart_fifo_fill(dev, g_tx_ring + t, (int)contig);
+        if (sent > 0) {
+          g_tx_tail = (t + (size_t)sent) % CSP_TX_RING_SIZE;
+          give_tx = true;
+        }
+      }
+      if (tx_ring_used() == 0U || atomic_get(&g_active) == 0) {
+        uart_irq_tx_disable(dev);
+        atomic_set(&g_tx_irq_on, 0);
+        if (tx_ring_used() > 0U && atomic_get(&g_active) != 0) {
+          atomic_set(&g_tx_irq_on, 1);
+          uart_irq_tx_enable(dev);
+        }
+      }
+    }
+  }
+  if (give_rx) k_sem_give(&g_rx_sem);
+  if (give_tx) k_sem_give(&g_tx_space_sem);
+}
+
+static int kiss_uart_tx(void *driver_data, const uint8_t *data, size_t data_length) {
+  (void)driver_data;
+  size_t off = 0U;
+  while (off < data_length) {
+    if (g_uart == NULL || atomic_get(&g_active) == 0) return CSP_ERR_TX;
+    const size_t avail = tx_ring_free();
+    if (avail == 0U) {
+      if (k_sem_take(&g_tx_space_sem, K_MSEC(50)) != 0 && wlb_stop_requested()) {
+        return CSP_ERR_TX;
+      }
+      continue;
+    }
+    const size_t chunk = (data_length - off) < avail ? (data_length - off) : avail;
+    const size_t h = g_tx_head;
+    const size_t first = (CSP_TX_RING_SIZE - h) < chunk ? (CSP_TX_RING_SIZE - h) : chunk;
+    memcpy(g_tx_ring + h, data + off, first);
+    if (chunk > first) memcpy(g_tx_ring, data + off + first, chunk - first);
+    g_tx_head = (h + chunk) % CSP_TX_RING_SIZE;
+    g_wire_tx_bytes += (uint64_t)chunk;
+    off += chunk;
+    if (atomic_get(&g_tx_irq_on) == 0) {
+      atomic_set(&g_tx_irq_on, 1);
+      uart_irq_tx_enable(g_uart);
+    }
+  }
+  return CSP_ERR_NONE;
+}
+
+static void csp_router_thread_fn(void *a, void *b, void *c) {
+  (void)a;
+  (void)b;
+  (void)c;
+  for (;;) {
+    (void)csp_route_work();
+  }
+}
+
+static void csp_rx_thread_fn(void *a, void *b, void *c) {
+  (void)a;
+  (void)b;
+  (void)c;
+  static uint8_t chunk[256];
+  for (;;) {
+    k_sem_take(&g_rx_sem, K_FOREVER);
+    while (atomic_get(&g_active) != 0) {
+      const size_t used = rx_ring_used();
+      if (used == 0U) break;
+      const size_t n = used < sizeof(chunk) ? used : sizeof(chunk);
+      const size_t t = g_rx_tail;
+      const size_t first = (CSP_RX_RING_SIZE - t) < n ? (CSP_RX_RING_SIZE - t) : n;
+      memcpy(chunk, g_rx_ring + t, first);
+      if (n > first) memcpy(chunk + first, g_rx_ring, n - first);
+      g_rx_tail = (t + n) % CSP_RX_RING_SIZE;
+      atomic_set(&g_rx_in_kiss, 1);
+      if (atomic_get(&g_active) != 0) {
+        csp_kiss_rx(&g_iface, chunk, n, NULL);
+      }
+      atomic_set(&g_rx_in_kiss, 0);
+      k_sem_give(&g_rx_idle_sem);
+    }
+  }
+}
+
+static void csp_init_once(void) {
+  if (g_csp_initialized) return;
+  k_sem_init(&g_rx_sem, 0, 1);
+  k_sem_init(&g_tx_space_sem, 0, 1);
+  k_sem_init(&g_rx_idle_sem, 0, 1);
+
+  csp_conf.dedup = CSP_DEDUP_OFF;
+  csp_init();
+
+  memset(&g_kiss_data, 0, sizeof(g_kiss_data));
+  g_kiss_data.tx_func = kiss_uart_tx;
+
+  memset(&g_iface, 0, sizeof(g_iface));
+  g_iface.name = CSP_IF_KISS_DEFAULT_NAME;
+#if defined(CONFIG_WLB_FW_ROLE_SERVER)
+  g_iface.addr = WLB_CSP_SERVER_ADDR;
+#else
+  g_iface.addr = WLB_CSP_CLIENT_ADDR;
+#endif
+  g_iface.netmask = 8;
+  g_iface.is_default = 1;
+  g_iface.driver_data = &g_iface;
+  g_iface.interface_data = &g_kiss_data;
+
+  csp_kiss_add_interface(&g_iface);
+  csp_iflist_check_dfl();
+
+  k_thread_create(&g_csp_router_thread, g_csp_router_stack,
+                  K_THREAD_STACK_SIZEOF(g_csp_router_stack), csp_router_thread_fn, NULL, NULL, NULL,
+                  K_PRIO_PREEMPT(1), 0, K_NO_WAIT);
+  k_thread_create(&g_csp_rx_thread, g_csp_rx_stack, K_THREAD_STACK_SIZEOF(g_csp_rx_stack),
+                  csp_rx_thread_fn, NULL, NULL, NULL, K_PRIO_PREEMPT(2), 0, K_NO_WAIT);
+  g_csp_initialized = true;
+}
+
+static uint32_t iface_err_sum(void) {
+  return g_iface.rx_error + g_iface.frame + g_iface.drop + g_iface.tx_error;
+}
+
+static int csp_open(const struct device *uart, uint32_t baud, wlb_kind_t kind) {
+  (void)baud;
+  csp_init_once();
+
+  g_uart = uart;
+  g_rx_head = 0U;
+  g_rx_tail = 0U;
+  g_tx_head = 0U;
+  g_tx_tail = 0U;
+  atomic_set(&g_tx_irq_on, 0);
+  g_io_errors = 0U;
+  g_tx_busy = 0U;
+  g_wire_rx_bytes = 0ULL;
+  g_wire_tx_bytes = 0ULL;
+
+  k_sem_reset(&g_rx_sem);
+  k_sem_reset(&g_tx_space_sem);
+
+  if (g_kiss_data.rx_packet != NULL) {
+    csp_buffer_free(g_kiss_data.rx_packet);
+    g_kiss_data.rx_packet = NULL;
+  }
+  g_kiss_data.rx_length = 0U;
+  g_kiss_data.rx_mode = KISS_MODE_NOT_STARTED;
+  g_kiss_data.rx_first = false;
+
+  g_sock_open = false;
+#if defined(CONFIG_WLB_FW_ROLE_SERVER)
+  if (kind != WLB_TELEMETRY) {
+    memset(&g_sock, 0, sizeof(g_sock));
+    g_sock.opts = CSP_SO_CONN_LESS;
+    if (csp_bind(&g_sock, CSP_ANY) != CSP_ERR_NONE || csp_listen(&g_sock, 0) != CSP_ERR_NONE) {
+      return -1;
+    }
+    g_sock_open = true;
+  }
+#else
+  {
+    const uint8_t port = (kind == WLB_TELEMETRY) ? WLB_CSP_PORT_SAMPLE : WLB_CSP_PORT_REPLY;
+    memset(&g_sock, 0, sizeof(g_sock));
+    g_sock.opts = CSP_SO_CONN_LESS;
+    if (csp_bind(&g_sock, port) != CSP_ERR_NONE || csp_listen(&g_sock, 0) != CSP_ERR_NONE) {
+      return -1;
+    }
+    g_sock_open = true;
+  }
+#endif
+
+  g_base_iface_errs = iface_err_sum();
+  atomic_set(&g_active, 1);
+  uart_irq_callback_user_data_set(uart, uart_isr, NULL);
+  uart_irq_rx_enable(uart);
+  return 0;
+}
+
+static void csp_close_fw(void) {
+  if (g_uart == NULL) return;
+  for (int i = 0; i < 200 && tx_ring_used() > 0U; ++i) k_msleep(1);
+  atomic_set(&g_active, 0);
+  uart_irq_tx_disable(g_uart);
+  uart_irq_rx_disable(g_uart);
+  uart_irq_callback_user_data_set(g_uart, NULL, NULL);
+  atomic_set(&g_tx_irq_on, 0);
+  k_sem_give(&g_rx_sem);
+  k_sem_give(&g_tx_space_sem);
+  for (int i = 0; i < 50 && atomic_get(&g_rx_in_kiss) != 0; ++i) {
+    (void)k_sem_take(&g_rx_idle_sem, K_MSEC(1));
+  }
+  k_msleep(5);
+  if (g_kiss_data.rx_packet != NULL) {
+    csp_buffer_free(g_kiss_data.rx_packet);
+    g_kiss_data.rx_packet = NULL;
+  }
+  if (g_sock_open) {
+    csp_socket_close(&g_sock);
+    g_sock_open = false;
+  }
+  g_uart = NULL;
+}
+
+#if defined(CONFIG_WLB_FW_ROLE_SERVER)
+static int csp_submit(const wlb_fw_call_t *call) {
+  (void)call;
+  return WLB_SUBMIT_ERROR;
+}
+
+static int csp_publish(uint32_t seq, uint64_t t_ns, const uint8_t *data, size_t length) {
+  if (length > WLB_FW_MAX_PAYLOAD) return WLB_SUBMIT_ERROR;
+  if (tx_ring_free() < length + 64U) {
+    ++g_tx_busy;
+    return WLB_SUBMIT_WOULD_BLOCK;
+  }
+  csp_packet_t *pkt = csp_buffer_get(0);
+  if (pkt == NULL) {
+    ++g_tx_busy;
+    return WLB_SUBMIT_WOULD_BLOCK;
+  }
+  put_le32(pkt->data, seq);
+  put_le64(pkt->data + 4, t_ns);
+  if (length > 0U) memcpy(pkt->data + 12, data, length);
+  pkt->length = (uint16_t)(12U + length);
+  csp_sendto(CSP_PRIO_NORM, WLB_CSP_CLIENT_ADDR, WLB_CSP_PORT_SAMPLE, WLB_CSP_PORT_SAMPLE,
+             CSP_O_NONE, pkt);
+  return WLB_SUBMIT_OK;
+}
+
+static void handle_server_pkt(csp_packet_t *req) {
+  if (req->id.dport == WLB_CSP_PORT_ADD) {
+    if (req->length != 12U) {
+      csp_buffer_free(req);
+      return;
+    }
+    const uint32_t seq = get_le32(req->data);
+    const int32_t a = (int32_t)get_le32(req->data + 4);
+    const int32_t b = (int32_t)get_le32(req->data + 8);
+    csp_packet_t *rep = csp_buffer_get(0);
+    if (rep == NULL) {
+      csp_buffer_free(req);
+      return;
+    }
+    put_le32(rep->data, seq);
+    put_le32(rep->data + 4, (uint32_t)(a + b));
+    rep->length = 8U;
+    csp_sendto_reply(req, rep, CSP_O_NONE);
+    csp_buffer_free(req);
+    wlb_note_event();
+    return;
+  }
+  if (req->id.dport == WLB_CSP_PORT_ECHO) {
+    if (req->length < 4U || (size_t)(req->length - 4U) > WLB_FW_MAX_PAYLOAD) {
+      csp_buffer_free(req);
+      return;
+    }
+    csp_packet_t *rep = csp_buffer_get(0);
+    if (rep == NULL) {
+      csp_buffer_free(req);
+      return;
+    }
+    memcpy(rep->data, req->data, req->length);
+    rep->length = req->length;
+    csp_sendto_reply(req, rep, CSP_O_NONE);
+    csp_buffer_free(req);
+    wlb_note_event();
+    return;
+  }
+  csp_buffer_free(req);
+}
+
+static int csp_poll(int timeout_ms) {
+  if (!g_sock_open) {
+    if (timeout_ms > 0) {
+      k_sem_reset(&g_tx_space_sem);
+      if (tx_ring_used() > (CSP_TX_RING_SIZE / 2U)) {
+        (void)k_sem_take(&g_tx_space_sem, K_MSEC(timeout_ms));
+      } else {
+        k_msleep(timeout_ms);
+      }
+    }
+    return 0;
+  }
+  csp_packet_t *pkt = csp_recvfrom(&g_sock, timeout_ms > 0 ? (uint32_t)timeout_ms : 0U);
+  while (pkt != NULL) {
+    handle_server_pkt(pkt);
+    pkt = csp_recvfrom(&g_sock, 0U);
+  }
+  return 0;
+}
+
+#else /* CONFIG_WLB_FW_ROLE_CLIENT */
+static int csp_submit(const wlb_fw_call_t *call) {
+  const size_t need = (call->kind == WLB_RPC) ? 64U : (call->length + 64U);
+  if (tx_ring_free() < need) {
+    ++g_tx_busy;
+    return WLB_SUBMIT_WOULD_BLOCK;
+  }
+  csp_packet_t *pkt = csp_buffer_get(0);
+  if (pkt == NULL) {
+    ++g_tx_busy;
+    return WLB_SUBMIT_WOULD_BLOCK;
+  }
+  if (call->kind == WLB_RPC) {
+    put_le32(pkt->data, call->seq);
+    put_le32(pkt->data + 4, (uint32_t)call->a);
+    put_le32(pkt->data + 8, (uint32_t)call->b);
+    pkt->length = 12U;
+    csp_sendto(CSP_PRIO_NORM, WLB_CSP_SERVER_ADDR, WLB_CSP_PORT_ADD, WLB_CSP_PORT_REPLY,
+               CSP_O_NONE, pkt);
+    return WLB_SUBMIT_OK;
+  }
+  if (call->length > WLB_FW_MAX_PAYLOAD) {
+    csp_buffer_free(pkt);
+    return WLB_SUBMIT_ERROR;
+  }
+  put_le32(pkt->data, call->seq);
+  if (call->length > 0U) memcpy(pkt->data + 4, call->data, call->length);
+  pkt->length = (uint16_t)(4U + call->length);
+  csp_sendto(CSP_PRIO_NORM, WLB_CSP_SERVER_ADDR, WLB_CSP_PORT_ECHO, WLB_CSP_PORT_REPLY,
+             CSP_O_NONE, pkt);
+  return WLB_SUBMIT_OK;
+}
+
+static int csp_publish(uint32_t seq, uint64_t t_ns, const uint8_t *data, size_t length) {
+  (void)seq;
+  (void)t_ns;
+  (void)data;
+  (void)length;
+  return WLB_SUBMIT_ERROR;
+}
+
+static void handle_client_pkt(csp_packet_t *pkt) {
+  if (pkt->id.dport == WLB_CSP_PORT_SAMPLE) {
+    if (pkt->length >= 12U) {
+      const uint32_t seq = get_le32(pkt->data);
+      const uint64_t t_ns = get_le64(pkt->data + 4);
+      wlb_on_sample(seq, t_ns, pkt->data + 12, (size_t)(pkt->length - 12U));
+    }
+    csp_buffer_free(pkt);
+    return;
+  }
+  if (pkt->length >= 4U) {
+    const uint32_t seq = get_le32(pkt->data);
+    const int slot = wlb_slot_of(seq);
+    if (slot >= 0) {
+      if (pkt->id.sport == WLB_CSP_PORT_ADD && pkt->length == 8U)
+        wlb_complete_add((uint32_t)slot, seq, (int32_t)get_le32(pkt->data + 4));
+      else if (pkt->id.sport == WLB_CSP_PORT_ECHO)
+        wlb_complete_echo((uint32_t)slot, seq, pkt->data + 4, (size_t)(pkt->length - 4U));
+      else
+        wlb_complete_fail((uint32_t)slot, seq);
+    }
+  }
+  csp_buffer_free(pkt);
+}
+
+static int csp_poll(int timeout_ms) {
+  if (!g_sock_open) return 0;
+  csp_packet_t *pkt = csp_recvfrom(&g_sock, timeout_ms > 0 ? (uint32_t)timeout_ms : 0U);
+  while (pkt != NULL) {
+    handle_client_pkt(pkt);
+    pkt = csp_recvfrom(&g_sock, 0U);
+  }
+  return 0;
+}
+#endif
+
+static void csp_extra(wlb_fw_extra_stats_t *out) {
+  const uint32_t cur_errs = g_csp_initialized ? iface_err_sum() : 0U;
+  *out = (wlb_fw_extra_stats_t){
+      .rx_pauses = 0U,
+      .io_errors = g_io_errors + (cur_errs - g_base_iface_errs),
+      .tx_busy = g_tx_busy,
+      .wire_rx_bytes = g_wire_rx_bytes,
+      .wire_tx_bytes = g_wire_tx_bytes,
+  };
+}
+
+const wlb_fw_impl_t wlb_fw_impl = {
+    .name = "libcsp",
+    .transport = "uart_irq",
+    .open = csp_open,
+    .close = csp_close_fw,
+    .submit = csp_submit,
+    .publish = csp_publish,
+    .poll = csp_poll,
+    .get_extra_stats = csp_extra,
+};
