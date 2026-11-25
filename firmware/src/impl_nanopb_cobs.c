@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "bench.pb.h"
 #include "envelope.h"
-#include "fw_harness.h"
+#include "fault.h"
 
 #include <pb_decode.h>
 #include <pb_encode.h>
@@ -31,7 +31,7 @@ static atomic_t g_tx_active = ATOMIC_INIT(0);
 static uint8_t g_rx_cobs[NP_MAX_COBS];
 static uint8_t g_rx_raw[NP_MAX_RAW];
 
-static uint32_t g_io_errors;
+static uint32_t g_io_errors, g_rejects;
 static uint32_t g_tx_busy;
 static uint64_t g_wire_rx_bytes;
 static uint64_t g_wire_tx_bytes;
@@ -166,6 +166,13 @@ static bool tx_send_raw(size_t body_len) {
   const size_t enc_len = cobs_encode(g_raw_tx, body_len + 2U, g_tx_buf);
   g_tx_buf[enc_len] = 0x00U;
   g_tx_len = enc_len + 1U;
+#if defined(CONFIG_WLB_FW_ROLE_SERVER)
+  if (wlb_fault_active()) {
+    const uint8_t *p = g_tx_buf;
+    if (!wlb_fault_chunk(&p, &g_tx_len) || g_tx_len > sizeof(g_tx_buf)) return false;
+    if (p != g_tx_buf) memcpy(g_tx_buf, p, g_tx_len);
+  }
+#endif
   g_tx_off = 0U;
   atomic_set(&g_tx_active, 1);
   uart_irq_tx_enable(g_uart);
@@ -181,7 +188,7 @@ static int np_open(const struct device *uart, uint32_t baud, wlb_kind_t kind) {
   g_tx_len = 0U;
   g_tx_off = 0U;
   atomic_set(&g_tx_active, 0);
-  g_io_errors = 0U;
+  g_io_errors = g_rejects = 0U;
   g_tx_busy = 0U;
   g_wire_rx_bytes = 0ULL;
   g_wire_tx_bytes = 0ULL;
@@ -218,8 +225,7 @@ static int np_submit(const wlb_fw_call_t *call) {
     env_put(g_raw_tx, ENV_REQ, METHOD_ECHO, call->seq);
     if (!pb_encode(&out, EchoRequest_fields, &req)) return WLB_SUBMIT_ERROR;
   }
-  tx_send_raw(ENV_SIZE + out.bytes_written);
-  return WLB_SUBMIT_OK;
+  return tx_send_raw(ENV_SIZE + out.bytes_written) ? WLB_SUBMIT_OK : WLB_SUBMIT_ERROR;
 }
 
 static int np_publish(uint32_t seq, uint64_t t_ns, const uint8_t *data, size_t length) {
@@ -236,8 +242,7 @@ static int np_publish(uint32_t seq, uint64_t t_ns, const uint8_t *data, size_t l
   env_put(g_raw_tx, ENV_MSG, METHOD_SAMPLE, seq);
   pb_ostream_t out = pb_ostream_from_buffer(g_raw_tx + ENV_SIZE, sizeof(g_raw_tx) - ENV_SIZE - 2U);
   if (!pb_encode(&out, Sample_fields, &sample)) return WLB_SUBMIT_ERROR;
-  tx_send_raw(ENV_SIZE + out.bytes_written);
-  return WLB_SUBMIT_OK;
+  return tx_send_raw(ENV_SIZE + out.bytes_written) ? WLB_SUBMIT_OK : WLB_SUBMIT_ERROR;
 }
 
 static void handle_frame(const uint8_t *buf, size_t len) {
@@ -328,7 +333,7 @@ static int np_poll(int timeout_ms) {
     if (delim == used) {
       if (used >= NP_MAX_COBS) {
         ring_drop(used);
-        ++g_io_errors;
+        ++g_rejects;
       }
       break;
     }
@@ -338,7 +343,7 @@ static int np_poll(int timeout_ms) {
     }
     if (delim > NP_MAX_COBS) {
       ring_drop(delim + 1U);
-      ++g_io_errors;
+      ++g_rejects;
       continue;
     }
 #if defined(CONFIG_WLB_FW_ROLE_SERVER)
@@ -348,14 +353,14 @@ static int np_poll(int timeout_ms) {
     ring_drop(delim + 1U);
     const size_t raw_len = cobs_decode(g_rx_cobs, delim, g_rx_raw, sizeof(g_rx_raw));
     if (raw_len < ENV_SIZE + 2U) {
-      ++g_io_errors;
+      ++g_rejects;
       continue;
     }
     const size_t body_len = raw_len - 2U;
     const uint16_t rx_crc =
         (uint16_t)g_rx_raw[body_len] | ((uint16_t)g_rx_raw[body_len + 1U] << 8);
     if (rx_crc != crc16_ccitt(g_rx_raw, body_len)) {
-      ++g_io_errors;
+      ++g_rejects;
       continue;
     }
     progressed = true;
@@ -370,7 +375,8 @@ static int np_poll(int timeout_ms) {
 static void np_extra(wlb_fw_extra_stats_t *out) {
   *out = (wlb_fw_extra_stats_t){
       .rx_pauses = 0U,
-      .io_errors = g_io_errors,
+      .io_errors = g_io_errors + (wlb_fault_active() ? 0U : g_rejects),
+      .frame_rejects = g_rejects,
       .tx_busy = g_tx_busy,
       .wire_rx_bytes = g_wire_rx_bytes,
       .wire_tx_bytes = g_wire_tx_bytes,

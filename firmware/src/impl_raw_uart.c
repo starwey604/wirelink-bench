@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "envelope.h"
-#include "fw_harness.h"
+#include "fault.h"
 
 #include <string.h>
 #include <zephyr/drivers/uart.h>
@@ -23,7 +23,7 @@ static size_t g_tx_len;
 static size_t g_tx_off;
 static atomic_t g_tx_active = ATOMIC_INIT(0);
 
-static uint32_t g_io_errors;
+static uint32_t g_io_errors, g_rejects;
 static uint32_t g_tx_busy;
 static uint64_t g_wire_rx_bytes;
 static uint64_t g_wire_tx_bytes;
@@ -107,6 +107,13 @@ static bool tx_start_frame(size_t body_len) {
   g_tx_buf[2] = (uint8_t)(body_len & 0xFFU);
   g_tx_buf[3] = (uint8_t)((body_len >> 8) & 0xFFU);
   g_tx_len = RAW_HDR_SIZE + body_len;
+#if defined(CONFIG_WLB_FW_ROLE_SERVER)
+  if (wlb_fault_active()) {
+    const uint8_t *p = g_tx_buf;
+    if (!wlb_fault_chunk(&p, &g_tx_len) || g_tx_len > sizeof(g_tx_buf)) return false;
+    if (p != g_tx_buf) memcpy(g_tx_buf, p, g_tx_len);
+  }
+#endif
   g_tx_off = 0U;
   atomic_set(&g_tx_active, 1);
   uart_irq_tx_enable(g_uart);
@@ -122,7 +129,7 @@ static int raw_open(const struct device *uart, uint32_t baud, wlb_kind_t kind) {
   g_tx_len = 0U;
   g_tx_off = 0U;
   atomic_set(&g_tx_active, 0);
-  g_io_errors = 0U;
+  g_io_errors = g_rejects = 0U;
   g_tx_busy = 0U;
   g_wire_rx_bytes = 0ULL;
   g_wire_tx_bytes = 0ULL;
@@ -179,14 +186,14 @@ static int raw_poll(int timeout_ms) {
   for (;;) {
     while (ring_used() >= RAW_HDR_SIZE && (ring_peek(0) != 0xAAU || ring_peek(1) != 0x55U)) {
       ring_drop(1);
-      ++g_io_errors;
+      ++g_rejects;
     }
     const size_t used = ring_used();
     if (used < RAW_HDR_SIZE) break;
     const size_t body_len = (size_t)ring_peek(2) | ((size_t)ring_peek(3) << 8);
     if (body_len < ENV_SIZE || body_len > RAW_MAX_BODY) {
       ring_drop(1);
-      ++g_io_errors;
+      ++g_rejects;
       continue;
     }
     if (used < RAW_HDR_SIZE + body_len) break;
@@ -233,7 +240,8 @@ static int raw_poll(int timeout_ms) {
 static void raw_extra(wlb_fw_extra_stats_t *out) {
   *out = (wlb_fw_extra_stats_t){
       .rx_pauses = 0U,
-      .io_errors = g_io_errors,
+      .io_errors = g_io_errors + (wlb_fault_active() ? 0U : g_rejects),
+      .frame_rejects = g_rejects,
       .tx_busy = g_tx_busy,
       .wire_rx_bytes = g_wire_rx_bytes,
       .wire_tx_bytes = g_wire_tx_bytes,

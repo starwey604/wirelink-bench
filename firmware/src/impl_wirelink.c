@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "bench_uart.h"
-#include "fw_harness.h"
+#include "fault.h"
 
 #include <string.h>
 #include <zephyr/kernel.h>
@@ -34,6 +34,17 @@ static int map_submit_result(wl_err_t error) {
 
 #if defined(CONFIG_WLB_FW_ROLE_SERVER)
 static server_node_t g_node;
+static wl_packet_sink_fn physical_submit;
+
+/* The packet port admits one physical TX lease. The edited buffer is static
+ * and remains untouched until that lease is returned (also for DMA). */
+static wl_packet_submit_t fault_submit(void *user, const uint8_t *bytes, size_t n,
+                                        wl_packet_token_t token) {
+  if (!wlb_fault_chunk(&bytes, &n)) return WL_PACKET_FAILED;
+  wl_packet_submit_t r = physical_submit(user, bytes, n, token);
+  /* A retry would advance the deterministic injection clock twice. */
+  return r == WL_PACKET_BUSY ? WL_PACKET_FAILED : r;
+}
 
 int32_t server_on_add(server_node_t *self, const add_request_t *request, add_response_t *response) {
   (void)self;
@@ -147,6 +158,10 @@ static int wl_open(const struct device *uart, uint32_t baud, wlb_kind_t kind) {
 
 #if defined(CONFIG_WLB_FW_ROLE_SERVER)
   const wl_err_t err = server_bind_instance(&g_node, g_instance_seq, transport);
+  if (err == WL_OK && wlb_fault_active()) {
+    physical_submit = g_node.node.stream->config.physical_submit;
+    g_node.node.stream->config.physical_submit = fault_submit;
+  }
 #else
   const wl_err_t err = client_bind_instance(&g_node, g_instance_seq, transport);
 #endif
@@ -189,7 +204,8 @@ static void wl_extra(wlb_fw_extra_stats_t *out) {
   wl_zephyr_uart_dma_get_stats(&g_adapter, &st);
   *out = (wlb_fw_extra_stats_t){
       .rx_pauses = 0U,
-      .io_errors = st.errors + g_corrupt_frames,
+      .io_errors = st.errors + (wlb_fault_active() ? 0U : g_corrupt_frames),
+      .frame_rejects = g_corrupt_frames,
       .tx_busy = st.tx_busy + g_tx_busy,
       .wire_rx_bytes = st.published_bytes,
       .wire_tx_bytes = st.tx_submissions,
@@ -199,7 +215,8 @@ static void wl_extra(wlb_fw_extra_stats_t *out) {
   wl_zephyr_uart_irq_get_stats(&g_adapter, &st);
   *out = (wlb_fw_extra_stats_t){
       .rx_pauses = st.rx_pauses,
-      .io_errors = st.errors + g_corrupt_frames,
+      .io_errors = st.errors + (wlb_fault_active() ? 0U : g_corrupt_frames),
+      .frame_rejects = g_corrupt_frames,
       .tx_busy = g_tx_busy,
       .wire_rx_bytes = st.rx_bytes,
       .wire_tx_bytes = st.tx_bytes,

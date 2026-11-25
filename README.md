@@ -20,7 +20,7 @@ Wirelink 与同类通信库在常见应用场景下的**横向**性能对比。�
 | 组 | 传输 | 已实现 | 场景 |
 | --- | --- | --- | --- |
 | x86 Linux 本机 | 各库惯用 loopback | `raw_udp`（UDP 下限）、`nanopb`（UDP + 8 B 信封）、`wirelink`（UDP + 生成节点）、`libcsp`（UDP + CSP CRC32）、`zenoh_pico`（TCP peer）、`erpc`（TCP + CRC16）、`zmq`（TCP + nanopb） | S1–S4 |
-| ESP32-S3 双板 | UART1（921600 / 3M baud） | `empty`（基线）、`raw_uart`（UART IRQ 下限）、`nanopb_cobs`、`libcsp`、`erpc`、`wirelink_irq`、`wirelink_dma` | S1–S4、S6、S10（Zephyr `main` + PR #127119/#127125） |
+| ESP32-S3 双板 | UART1（921600 / 3M baud） | `empty`（基线）、`raw_uart`（UART IRQ 下限）、`nanopb_cobs`、`libcsp`、`erpc`、`wirelink_irq`、`wirelink_dma` | S1–S4、S6、S8、S10（Zephyr `main` + PR #127119/#127125） |
 
 > [!NOTE]
 > `zenoh-pico` 暂仅保留主机端对比：1.10.2 版本的串口链路要求接入端主动响应 `zenohd` 路由器握手（`_Z_FLAG_SERIAL_ACK`），Zephyr `uart_zephyr.c` 未提供服务端应答逻辑且串口接收使用 `uart_poll_in` 忙等，同时其串口 MTU 固定为 1500 B，无法直接做双 MCU 对测。
@@ -84,6 +84,8 @@ python3 tools/wlb_esp32.py run --server-port /dev/ttyACM0 --client-port /dev/tty
 ```
 
 只看控制流与遥测争用时，给 `run` 加 `--scenarios s6`。同一轮先跑无背景的 Add（win=1），再让 server 在控制请求期间按 500、1000 Hz 发送 256 B Sample。每个请求都校验返回值，正确回复才进入 RTT 分位数。报告按同一实现、波特率和轮次计算 p50/p99/max 相对空载的倍数；**未发时隙**是发送端未能维持目标速率，**传输丢失**按已接受发送数与接收数之差计算，两者分开报告。921600 baud 下，500 Hz × 256 B 的载荷本身已超过 8N1 线速。
+
+用 `--scenarios s8` 单独测干扰恢复。发送端在各库完成封帧后，每 1250 或 125 个原始线上字节翻转一位、删除一字节或插入 `0xa7`；相当于每 $10^4$ 或 $10^3$ 个数据位一次事件。每轮先发 8 帧预热，最后 16 帧不注入。应用按序号、时间标签和完整载荷判定**错误交付**；被 CRC 拒收或失同步而丢失另计。恢复间距取发送端故障帧到下一个已证实交付的无故障帧；接收中断取接收端前后两次无故障交付的间隔。板间时钟无需同步。
 
 `run` 使用已构建镜像，不在采集期间重编译；源代码或配置更改后先执行 `build`。
 

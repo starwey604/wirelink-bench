@@ -16,7 +16,7 @@ extern "C" {
 #define WLB_FW_MAX_LAT_SAMPLES 4096U
 #define WLB_FW_MAX_SEEN_BITS 8192U
 
-typedef enum { WLB_RPC = 0, WLB_ECHO = 1, WLB_TELEMETRY = 2, WLB_MIXED = 3 } wlb_kind_t;
+typedef enum { WLB_RPC = 0, WLB_ECHO = 1, WLB_TELEMETRY = 2, WLB_MIXED = 3, WLB_FLIP, WLB_DROP, WLB_INSERT } wlb_kind_t;
 
 typedef struct {
   uint32_t baud;
@@ -26,7 +26,7 @@ typedef struct {
   uint32_t count;
   uint32_t warmup;
   uint32_t rate_hz;
-  uint32_t timeout_ms;
+  uint32_t timeout_ms, fault_stride;
 } wlb_fw_case_t;
 
 typedef struct {
@@ -40,7 +40,7 @@ typedef struct {
 
 typedef struct {
   uint32_t rx_pauses;
-  uint32_t io_errors;
+  uint32_t io_errors, frame_rejects, read_timeouts;
   uint32_t tx_busy;
   uint64_t wire_rx_bytes;
   uint64_t wire_tx_bytes;

@@ -3,10 +3,10 @@
 """wirelink-bench ESP32-S3 dual-board UART orchestrator.
 
 Commands:
-  build      Build firmware images for empty, raw_uart, wirelink_irq, wirelink_dma
+  build      Build the empty baseline and all six UART implementations
   footprint  Measure static Flash/RAM (S10) from built ELFs and check heap usage
   flash      Flash one implementation onto --server-port and --client-port
-  run        Flash, execute S1-S4 UART matrix across dual boards, and write report
+  run        Flash, execute the S1–S4, S6 and S8 UART matrix across dual boards, and write report
   report     Rebuild summary.md from an existing results/esp32-* run directory
 """
 from __future__ import annotations
@@ -36,6 +36,7 @@ BOARD = "esp32s3_devkitc/esp32s3/procpu"
 
 ALL_IMPLS = ["empty", "raw_uart", "nanopb_cobs", "libcsp", "erpc", "wirelink_irq", "wirelink_dma"]
 BENCH_IMPLS = ["raw_uart", "nanopb_cobs", "libcsp", "erpc", "wirelink_irq", "wirelink_dma"]
+FAULTS = {"flip", "drop", "insert"}
 FLOOR = "raw_uart"
 IMPL_META = {
     "empty": ("none", "空固件基线（仅作 S10 增量对照）"),
@@ -391,9 +392,11 @@ def expand_cases(cfg: dict, bauds_override: list[int] | None, only: set[str] | N
                 if quick:
                     count = max(20, count // 5)
                     warmup = max(5, warmup // 5)
+                    if sc["kind"] in FAULTS: count = max(count, 64)
                 cases.append({
                     "scenario_id": sid,
                     "title": sc["title"],
+                    **({"fault_stride": int(sc["fault_stride"])} if sc["kind"] in FAULTS else {}),
                     "baud": int(baud),
                     "kind": sc["kind"],
                     "size": int(sz),
@@ -417,12 +420,13 @@ def set_baud(server_ser, client_ser, baud: int) -> None:
 
 
 def run_pair(server_ser, client_ser, impl: str, case: dict, timeout_ms: int) -> tuple[dict, dict]:
+    extension = f' {case["fault_stride"]}' if case["kind"] in FAULTS else ""
     cmd = (
         f"RUN {case['baud']} {case['kind']} {case['size']} {case['window']} "
-        f"{case['count']} {case['warmup']} {case['rate_hz']} {timeout_ms}\n"
+        f"{case['count']} {case['warmup']} {case['rate_hz']} {timeout_ms}{extension}\n"
     ).encode()
     case_timeout_s = max(15.0, (case["count"] + case["warmup"]) * 0.08 + 10.0)
-    if case["kind"] == "telemetry":
+    if case["kind"] == "telemetry" or case["kind"] in FAULTS:
         client_ser.reset_input_buffer()
         server_ser.reset_input_buffer()
         client_ser.write(cmd)
@@ -453,6 +457,51 @@ def fmt_lat(r: dict) -> str:
     return f"{med([l.get('p50', 0)]):.1f} / {med([l.get('p99', 0)]):.1f} / {med([l.get('max', 0)]):.1f}"
 
 
+def fault_metrics(server: dict, client: dict) -> dict:
+    """Durations are always differences on one board's clock, never UART0 wall time."""
+    tx, rx = server["tx_us"], client["valid_rx_us"]
+    damaged = set(server["damaged_seq"])
+    if len(tx) != len(rx) or not all(tx) or not damaged:
+        raise ValueError("incomplete fault trace")
+    recovered, outages = [], []
+    censored = 0
+    for seq in sorted(damaged):
+        following = next((j for j in range(seq + 1, len(rx)) if rx[j] and j not in damaged), None)
+        if following is None:
+            censored += 1
+            continue
+        # TX spacing to the next clean frame known to be accepted. RX outage
+        # includes the interval from the preceding intact sample to recovery.
+        recovered.append(tx[following] - tx[seq])
+        prior = next((j for j in range(seq - 1, -1, -1) if rx[j] and j not in damaged), None)
+        if prior is not None:
+            outages.append(rx[following] - rx[prior])
+    return {"valid": sum(bool(x) for x in rx), "censored": censored,
+            "tx_recovery_us": recovered, "rx_outage_us": outages}
+
+
+def case_passed(case: dict, server: dict, client: dict) -> bool:
+    if not (server["ok"] and client["ok"]) or any(
+        role.get(key, 0) for role in (server, client)
+        for key in ("io_errors", "corrupt", "failed", "timeouts")
+    ):
+        return False
+    kind = case["kind"]
+    total = case["count"] + case["warmup"]
+    if kind in FAULTS:
+        # Loss and acquisition deadlines are S8 measurements; accepting a wrong
+        # application message or failing to apply the requested faults is a failure.
+        return (server["sent"] == client["expected"] == total
+                and 0 < server["injected"] == server["exposed_bytes"] // case["fault_stride"]
+                and len(server["tx_us"]) == len(client["valid_rx_us"]) == total
+                and all(server["tx_us"]))
+    if kind == "telemetry":
+        return server["sent"] == client["received"] == total and not (client["lost"] or client["dup"])
+    if kind == "mixed" and client["samples_received"] != server["samples_sent"]:
+        return False
+    return client["lat_us"]["n"] == case["count"]
+
+
 def write_summary(run_dir: Path, manifest: dict, records: list[dict], footprint: dict) -> None:
     by_key: dict[tuple, list[tuple[dict, dict]]] = {}
     for rec in records:
@@ -467,6 +516,8 @@ def write_summary(run_dir: Path, manifest: dict, records: list[dict], footprint:
         f"- Zephyr：`{manifest['zephyr_rev'][:12]}`（dirty={manifest['zephyr_dirty']}），Wirelink：`{manifest['wirelink_rev'][:12]}`（dirty={manifest['wirelink_dirty']}）",
         f"- 重复次数：{manifest['repeat']}（下表为各次中位数），场景文件：[{manifest['scenario_file']}]({manifest['scenario_file']})\n",
     ]
+    passed = sum(case_passed(r["case"], r["server"], r["client"]) for r in records)
+    lines.append(f"- 完成 {len(records)} 组，满足各场景完整性条件 {passed} 组。S8 的丢帧单列，错误交付判为失败。\n")
     if footprint:
         lines += ["## S10 静态内存与堆使用\n", format_footprint_md(footprint), ""]
 
@@ -495,6 +546,30 @@ def write_summary(run_dir: Path, manifest: dict, records: list[dict], footprint:
             kind = sub[0]["case"]["kind"]
             lines.append(f"### {title}（`{baud}` bps）\n")
             combos = sorted({(r["case"]["size"], r["case"]["window"], r["case"]["rate_hz"]) for r in sub})
+            if kind in FAULTS:
+                lines += [
+                    "| 实现 | 注入事件 / 暴露字节 | 有效交付 / 发送 | 错误交付 | 恢复间距 p50 (ms) | RX 中断最长 (ms) | 未恢复事件 / 观测截止 / 读超时 |",
+                    "|---|---:|---:|---:|---:|---:|---:|",
+                ]
+                for im in impls:
+                    group = [r for r in sub if r["impl"] == im]
+                    if not group: continue
+                    metrics = [fault_metrics(r["server"], r["client"]) for r in group]
+                    recover = [x for m in metrics for x in m["tx_recovery_us"]]
+                    outages = [x for m in metrics for x in m["rx_outage_us"]]
+                    median = f"{med(recover) / 1000:.2f}" if recover else "—"
+                    longest = f"{max(outages) / 1000:.2f}" if outages else "—"
+                    injected = sum(r["server"]["injected"] for r in group)
+                    exposed = sum(r["server"]["exposed_bytes"] for r in group)
+                    sent = sum(r["server"]["sent"] for r in group)
+                    false_accept = sum(r["client"]["corrupt"] for r in group)
+                    deadlines = sum(r["client"]["receive_deadline"] for r in group)
+                    read_timeouts = (str(sum(r["client"]["read_timeouts"] for r in group))
+                                     if all("read_timeouts" in r["client"] for r in group) else "—")
+                    lines.append(f"| `{im}` | {injected} / {exposed} | {sum(m['valid'] for m in metrics)} / {sent} | "
+                                 f"{false_accept} | {median} | {longest} | {sum(m['censored'] for m in metrics)} / {deadlines} / {read_timeouts} |")
+                lines.append("")
+                continue
             if kind == "mixed":
                 lines += [
                     "| 实现 | 背景目标 / 实发 (Hz) | Add RTT p50 / p99 / max (µs) | 相对空载 (×) | 未发时隙 / 在途丢失 | RPC 失败 / 超时 |",
@@ -542,7 +617,7 @@ def write_summary(run_dir: Path, manifest: dict, records: list[dict], footprint:
                         mx = med([c["lat_us"]["max"] for c in clis])
                         ccpu = med([c["cpu_us_per_op"] for c in clis])
                         scpu = med([s["cpu_us_per_op"] for s in srvs])
-                        ok = all(s.get("ok") and c.get("ok") for s, c in pairs)
+                        ok = all(case_passed(sub[0]["case"], s, c) for s, c in pairs)
                         errs = sum(c.get("failed", 0) + c.get("timeouts", 0) + c.get("io_errors", 0) + s.get("io_errors", 0) for s, c in pairs)
                         wb = int(med([c.get("would_block", 0) for c in clis]))
                         flag = "" if ok else " **FAIL**"
@@ -570,7 +645,7 @@ def write_summary(run_dir: Path, manifest: dict, records: list[dict], footprint:
                         mx = med([c["lat_us"]["max"] for c in clis])
                         pcpu = med([s["cpu_us_per_op"] for s in srvs])
                         scpu = med([c["cpu_us_per_op"] for c in clis])
-                        ok = all(s.get("ok") and c.get("ok") for s, c in pairs)
+                        ok = all(case_passed(sub[0]["case"], s, c) for s, c in pairs)
                         corrupt = sum(c.get("corrupt", 0) for c in clis)
                         io_err = sum(c.get("io_errors", 0) + s.get("io_errors", 0) for s, c in pairs)
                         lines.append(
@@ -638,11 +713,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                             set_baud(srv, cli, case["baud"])
                             active_baud = case["baud"]
                         srep, crep = run_pair(srv, cli, im, case, args.timeout_ms)
-                        ok = bool(srep.get("ok") and crep.get("ok"))
-                        if case["kind"] == "mixed":
-                            ok = ok and (crep["samples_received"] <= srep["samples_sent"]
-                                         and crep["lat_us"]["n"] == case["count"]
-                                         and not (crep["corrupt"] or crep["io_errors"] or srep["io_errors"]))
+                        ok = case_passed(case, srep, crep)
                         if not ok:
                             all_ok = False
                         rec = {"impl": im, "rep": rep, "case": case, "server": srep, "client": crep}

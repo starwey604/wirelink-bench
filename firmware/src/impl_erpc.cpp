@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "bench_client.hpp"
 #include "bench_server.hpp"
-#include "fw_harness.h"
+#include "fault.h"
 
 #include "erpc_basic_codec.hpp"
 #include "erpc_client_manager.h"
@@ -38,7 +38,7 @@ atomic_t g_active = ATOMIC_INIT(0);
 atomic_t g_tx_irq_on = ATOMIC_INIT(0);
 
 
-uint32_t g_io_errors = 0U;
+uint32_t g_io_errors = 0U, g_rejects = 0U, g_read_timeouts = 0U;
 uint32_t g_tx_busy = 0U;
 uint64_t g_wire_rx_bytes = 0ULL;
 uint64_t g_wire_tx_bytes = 0ULL;
@@ -166,6 +166,7 @@ class WlbZephyrUartTransport final : public erpc::FramedTransport {
       }
       const uint32_t now = wlb_now_ms();
       if (static_cast<int32_t>(now - deadline) >= 0) {
+        ++g_read_timeouts;
         return kErpcStatus_ReceiveFailed;
       }
       (void)k_sem_take(&g_rx_sem, K_MSEC(10));
@@ -174,6 +175,13 @@ class WlbZephyrUartTransport final : public erpc::FramedTransport {
   }
 
   erpc_status_t underlyingSend(const uint8_t *data, uint32_t size) override {
+#if defined(CONFIG_WLB_FW_ROLE_SERVER)
+    if (wlb_fault_active()) {
+      size_t n = size;
+      if (!wlb_fault_chunk(&data, &n)) return kErpcStatus_SendFailed;
+      size = static_cast<uint32_t>(n);
+    }
+#endif
     uint32_t sent = 0U;
     while (sent < size) {
       if (g_uart == nullptr || atomic_get(&g_active) == 0 || wlb_stop_requested()) {
@@ -277,7 +285,7 @@ int erpc_fw_open(const struct device *uart, uint32_t baud, wlb_kind_t kind) {
   g_tx_head = 0U;
   g_tx_tail = 0U;
   atomic_set(&g_tx_irq_on, 0);
-  g_io_errors = 0U;
+  g_io_errors = g_rejects = g_read_timeouts = 0U;
   g_tx_busy = 0U;
   g_wire_rx_bytes = 0ULL;
   g_wire_tx_bytes = 0ULL;
@@ -421,7 +429,7 @@ int erpc_fw_poll(int timeout_ms) {
   }
   while (!wlb_stop_requested() && g_transport->hasMessage()) {
     if (g_server->poll() != kErpcStatus_Success) {
-      ++g_io_errors;
+      ++g_rejects;
       break;
     }
   }
@@ -431,7 +439,9 @@ int erpc_fw_poll(int timeout_ms) {
 void erpc_fw_extra(wlb_fw_extra_stats_t *out) {
   *out = {
       .rx_pauses = 0U,
-      .io_errors = g_io_errors,
+      .io_errors = g_io_errors + (wlb_fault_active() ? 0U : g_rejects),
+      .frame_rejects = g_rejects,
+      .read_timeouts = g_read_timeouts,
       .tx_busy = g_tx_busy,
       .wire_rx_bytes = g_wire_rx_bytes,
       .wire_tx_bytes = g_wire_tx_bytes,

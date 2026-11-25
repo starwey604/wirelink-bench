@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include "fw_harness.h"
+#include "fault.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -57,6 +57,9 @@ static const char *kind_name(wlb_kind_t kind) {
   switch (kind) {
     case WLB_RPC: return "rpc";
     case WLB_ECHO: return "echo";
+    case WLB_FLIP: return "flip";
+    case WLB_DROP: return "drop";
+    case WLB_INSERT: return "insert";
     case WLB_MIXED: return "mixed";
     default: return "telemetry";
   }
@@ -177,6 +180,8 @@ static void print_cpu(const k_thread_runtime_stats_t *begin, const k_thread_runt
 static void print_extra(void) {
   wlb_fw_extra_stats_t st = {0};
   wlb_fw_impl.get_extra_stats(&st);
+  if (wlb_fault_active()) printk(",\"frame_rejects\":%u,\"read_timeouts\":%u",
+                                 st.frame_rejects, st.read_timeouts);
   printk(",\"rx_pauses\":%" PRIu32 ",\"io_errors\":%" PRIu32 ",\"tx_busy\":%" PRIu32
          ",\"wire_rx_bytes\":%" PRIu64 ",\"wire_tx_bytes\":%" PRIu64,
          st.rx_pauses, st.io_errors, st.tx_busy, st.wire_rx_bytes, st.wire_tx_bytes);
@@ -421,7 +426,8 @@ static int run_publisher(const wlb_fw_case_t *c) {
       if (atomic_get(&g_stop_requested) != 0) break;
     }
     wlb_fill(data, c->size, (uint32_t)seq);
-    const uint64_t t = now_ns();
+    if (wlb_fault_kind(c->kind)) wlb_fault_select((uint32_t)seq);
+    const uint64_t t = wlb_fault_kind(c->kind) ? wlb_fault_tag((uint32_t)seq) : now_ns();
     int result;
     while ((result = wlb_fw_impl.publish((uint32_t)seq, t, data, c->size)) == WLB_SUBMIT_WOULD_BLOCK) {
       if (atomic_get(&g_stop_requested) != 0) break;
@@ -444,6 +450,7 @@ done:;
   }
   const uint64_t elapsed_ns = end_ns > start_ns ? end_ns - start_ns : 0ULL;
   print_head("publisher", c);
+  wlb_fault_report();
   printk(",\"sent\":%" PRIu64 ",\"would_block\":%" PRIu64 ",\"elapsed_s\":", sent, would_block);
   print_us_as_s(elapsed_ns / 1000ULL);
   printk(",\"send_rate\":");
@@ -486,7 +493,12 @@ void wlb_on_sample(uint32_t seq, uint64_t t_ns, const uint8_t *data, size_t leng
     ++S.corrupt;
     return;
   }
-  if (length != S.cfg->size || !wlb_check(data, length, seq)) ++S.corrupt;
+  bool valid = length == S.cfg->size && wlb_check(data, length, seq) &&
+      (!wlb_fault_kind(S.cfg->kind) || t_ns == wlb_fault_tag(seq));
+  if (!valid) ++S.corrupt;
+#if !defined(CONFIG_WLB_FW_ROLE_SERVER)
+  else if (wlb_fault_kind(S.cfg->kind)) wlb_fault_received(seq);
+#endif
   const uint8_t bit = (uint8_t)(1U << (seq & 7U));
   if (S.seen[seq >> 3] & bit) {
     ++S.dup;
@@ -521,6 +533,7 @@ static int run_subscriber(const wlb_fw_case_t *c) {
   (void)k_thread_runtime_stats_all_get(&S.cpu_begin);
   const uint64_t start_ns = now_ns();
   int status = 0;
+  bool expired = false;
   printk("READY\n");
   while (atomic_get(&g_stop_requested) == 0 && S.received < S.total) {
     if (wlb_fw_impl.poll(5) < 0) {
@@ -528,7 +541,14 @@ static int run_subscriber(const wlb_fw_case_t *c) {
       break;
     }
     const uint64_t now = now_ns();
-    if (S.any && now - S.last_ns > 500000000ULL) break;
+    if (wlb_fault_kind(c->kind)) {
+      /* Persistent loss of sync is an observation, not permission to stop
+       * listening before the clean tail has been sent. */
+      if (now - start_ns > S.total * 1000000000ULL / c->rate_hz + 750000000ULL) {
+        expired = true;
+        break;
+      }
+    } else if (S.any && now - S.last_ns > 500000000ULL) break;
     if (!S.any && now - start_ns > 15000000000ULL) break;
   }
   k_thread_runtime_stats_t cpu_end;
@@ -536,6 +556,8 @@ static int run_subscriber(const wlb_fw_case_t *c) {
   const uint64_t span_ns = (S.any && S.last_ns > S.first_ns) ? S.last_ns - S.first_ns : 0ULL;
   const uint64_t cpu_ops = S.received > c->warmup ? S.received - c->warmup : S.received;
   print_head("subscriber", c);
+  if (wlb_fault_active()) printk(",\"receive_deadline\":%u", expired ? 1U : 0U);
+  wlb_fault_report();
   printk(",\"expected\":%" PRIu64 ",\"received\":%" PRIu64 ",\"lost\":%" PRIu64
          ",\"dup\":%" PRIu64 ",\"ooo\":%" PRIu64 ",\"corrupt\":%" PRIu64 ",\"recv_rate\":",
          S.total, S.received, S.total - S.received, S.dup, S.ooo, S.corrupt);
@@ -588,6 +610,9 @@ static bool parse_run_line(char *line, wlb_fw_case_t *out) {
   if (!next_tok(&p, &tok)) return false;
   if (strcmp(tok, "rpc") == 0) out->kind = WLB_RPC;
   else if (strcmp(tok, "mixed") == 0) out->kind = WLB_MIXED;
+  else if (strcmp(tok, "flip") == 0) out->kind = WLB_FLIP;
+  else if (strcmp(tok, "drop") == 0) out->kind = WLB_DROP;
+  else if (strcmp(tok, "insert") == 0) out->kind = WLB_INSERT;
   else if (strcmp(tok, "echo") == 0) out->kind = WLB_ECHO;
   else if (strcmp(tok, "telemetry") == 0) out->kind = WLB_TELEMETRY;
   else return false;
@@ -597,6 +622,11 @@ static bool parse_run_line(char *line, wlb_fw_case_t *out) {
   if (!next_tok(&p, &tok) || !parse_u32_str(tok, &out->warmup)) return false;
   if (!next_tok(&p, &tok) || !parse_u32_str(tok, &out->rate_hz)) return false;
   if (!next_tok(&p, &tok) || !parse_u32_str(tok, &out->timeout_ms)) return false;
+  if (wlb_fault_kind(out->kind) &&
+      (!next_tok(&p, &tok) || !parse_u32_str(tok, &out->fault_stride) ||
+       out->fault_stride < 125U || out->size > 64U || !out->rate_hz ||
+       out->count <= WLB_FAULT_TAIL ||
+       (uint64_t)out->count + out->warmup > WLB_FAULT_MAX_FRAMES)) return false;
   if (out->size > WLB_FW_MAX_PAYLOAD || out->window == 0U || out->window > WLB_FW_MAX_WINDOW ||
       out->count == 0U || (uint64_t)out->warmup + out->count > WLB_FW_MAX_SEEN_BITS) {
     return false;
@@ -715,16 +745,18 @@ int main(void) {
     const wlb_fw_case_t cmd = qcmd.run;
     g_case_timeout_ms = cmd.timeout_ms;
     clear_uart_pending(g_bench_uart);
-    if (wlb_fw_impl.open(g_bench_uart, cmd.baud, cmd.kind) != 0) {
+    wlb_fault_reset(&cmd);
+    wlb_kind_t transport_kind = wlb_fault_kind(cmd.kind) ? WLB_TELEMETRY : cmd.kind;
+    if (wlb_fw_impl.open(g_bench_uart, cmd.baud, transport_kind) != 0) {
       printk("WLB_ERR impl_open\n");
       printk("WLB_IDLE\n");
       continue;
     }
 #if defined(CONFIG_WLB_FW_ROLE_SERVER)
-    if (cmd.kind == WLB_TELEMETRY) (void)run_publisher(&cmd);
+    if (transport_kind == WLB_TELEMETRY) (void)run_publisher(&cmd);
     else (void)run_server(&cmd);
 #else
-    if (cmd.kind == WLB_TELEMETRY) (void)run_subscriber(&cmd);
+    if (transport_kind == WLB_TELEMETRY) (void)run_subscriber(&cmd);
     else (void)run_client(&cmd);
 #endif
     wlb_fw_impl.close();

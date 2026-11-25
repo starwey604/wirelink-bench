@@ -24,6 +24,9 @@ endif()
 
 target_include_directories(app PRIVATE "${_bench_root}/impls/common")
 target_sources(app PRIVATE src/main.c)
+if(NOT CONFIG_WLB_FW_IMPL_EMPTY)
+  target_sources(app PRIVATE src/fault.c)
+endif()
 target_compile_features(app PRIVATE c_std_11)
 target_compile_options(app PRIVATE
   $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra -Werror>

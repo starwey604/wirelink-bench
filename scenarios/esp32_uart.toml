@@ -50,3 +50,57 @@ window = [1]
 rate = [0, 500, 1000]  # 0 is the paired idle control, not saturation
 count = 500
 warmup = 50
+
+[s8_flip_1250]
+title = "S8 翻转 1 bit，每 1250 个原始线上字节"
+kind = "flip"
+fault_stride = 1250
+size = [64]
+rate = [200]
+count = 128
+warmup = 8
+
+[s8_flip_125]
+title = "S8 翻转 1 bit，每 125 个原始线上字节"
+kind = "flip"
+fault_stride = 125
+size = [64]
+rate = [200]
+count = 128
+warmup = 8
+
+[s8_drop_1250]
+title = "S8 丢失 1 B，每 1250 个原始线上字节"
+kind = "drop"
+fault_stride = 1250
+size = [64]
+rate = [200]
+count = 128
+warmup = 8
+
+[s8_drop_125]
+title = "S8 丢失 1 B，每 125 个原始线上字节"
+kind = "drop"
+fault_stride = 125
+size = [64]
+rate = [200]
+count = 128
+warmup = 8
+
+[s8_insert_1250]
+title = "S8 插入 1 B，每 1250 个原始线上字节"
+kind = "insert"
+fault_stride = 1250
+size = [64]
+rate = [200]
+count = 128
+warmup = 8
+
+[s8_insert_125]
+title = "S8 插入 1 B，每 125 个原始线上字节"
+kind = "insert"
+fault_stride = 125
+size = [64]
+rate = [200]
+count = 128
+warmup = 8

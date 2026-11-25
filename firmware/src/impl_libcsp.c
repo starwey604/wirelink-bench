@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "envelope.h"
-#include "fw_harness.h"
+#include "fault.h"
 
 #include <csp/csp.h>
 #include <csp/interfaces/csp_if_kiss.h>
@@ -48,7 +48,7 @@ static uint32_t g_io_errors;
 static uint32_t g_tx_busy;
 static uint64_t g_wire_rx_bytes;
 static uint64_t g_wire_tx_bytes;
-static uint32_t g_base_iface_errs;
+static uint32_t g_base_iface_errs, g_base_rejects;
 
 K_THREAD_STACK_DEFINE(g_csp_router_stack, 2048);
 K_THREAD_STACK_DEFINE(g_csp_rx_stack, 2048);
@@ -126,6 +126,9 @@ static void uart_isr(const struct device *dev, void *user_data) {
 
 static int kiss_uart_tx(void *driver_data, const uint8_t *data, size_t data_length) {
   (void)driver_data;
+#if defined(CONFIG_WLB_FW_ROLE_SERVER)
+  if (wlb_fault_active() && !wlb_fault_chunk(&data, &data_length)) return CSP_ERR_TX;
+#endif
   size_t off = 0U;
   while (off < data_length) {
     if (g_uart == NULL || atomic_get(&g_active) == 0) return CSP_ERR_TX;
@@ -276,6 +279,7 @@ static int csp_open(const struct device *uart, uint32_t baud, wlb_kind_t kind) {
 #endif
 
   g_base_iface_errs = iface_err_sum();
+  g_base_rejects = g_iface.frame + g_iface.rx_error;
   atomic_set(&g_active, 1);
   uart_irq_callback_user_data_set(uart, uart_isr, NULL);
   uart_irq_rx_enable(uart);
@@ -474,9 +478,11 @@ static int csp_poll(int timeout_ms) {
 
 static void csp_extra(wlb_fw_extra_stats_t *out) {
   const uint32_t cur_errs = g_csp_initialized ? iface_err_sum() : 0U;
+  const uint32_t rejects = g_iface.frame + g_iface.rx_error - g_base_rejects;
   *out = (wlb_fw_extra_stats_t){
       .rx_pauses = 0U,
-      .io_errors = g_io_errors + (cur_errs - g_base_iface_errs),
+      .io_errors = g_io_errors + cur_errs - g_base_iface_errs - (wlb_fault_active() ? rejects : 0U),
+      .frame_rejects = rejects,
       .tx_busy = g_tx_busy,
       .wire_rx_bytes = g_wire_rx_bytes,
       .wire_tx_bytes = g_wire_tx_bytes,
