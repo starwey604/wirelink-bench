@@ -126,9 +126,6 @@ static void uart_isr(const struct device *dev, void *user_data) {
 
 static int kiss_uart_tx(void *driver_data, const uint8_t *data, size_t data_length) {
   (void)driver_data;
-#if defined(CONFIG_WLB_FW_ROLE_SERVER)
-  if (wlb_fault_active() && !wlb_fault_chunk(&data, &data_length)) return CSP_ERR_TX;
-#endif
   size_t off = 0U;
   while (off < data_length) {
     if (g_uart == NULL || atomic_get(&g_active) == 0) return CSP_ERR_TX;
@@ -154,6 +151,13 @@ static int kiss_uart_tx(void *driver_data, const uint8_t *data, size_t data_leng
   }
   return CSP_ERR_NONE;
 }
+
+#if defined(CONFIG_WLB_FW_ROLE_SERVER)
+static int kiss_fault_tx(void *driver_data, const uint8_t *data, size_t length) {
+  if (!wlb_fault_chunk(&data, &length)) return CSP_ERR_TX;
+  return kiss_uart_tx(driver_data, data, length);
+}
+#endif
 
 static void csp_router_thread_fn(void *a, void *b, void *c) {
   (void)a;
@@ -232,6 +236,11 @@ static uint32_t iface_err_sum(void) {
 static int csp_open(const struct device *uart, uint32_t baud, wlb_kind_t kind) {
   (void)baud;
   csp_init_once();
+#if defined(CONFIG_WLB_FW_ROLE_SERVER)
+  /* KISS invokes tx_func once per unescaped byte. Bind the fault editor at
+   * the case boundary; clean streams go directly to the original writer. */
+  g_kiss_data.tx_func = wlb_fault_active() ? kiss_fault_tx : kiss_uart_tx;
+#endif
 
   g_uart = uart;
   g_rx_head = 0U;
