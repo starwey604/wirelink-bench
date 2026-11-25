@@ -1,0 +1,277 @@
+From a5b899b532e78ab91275229fd5662e2d800621b2 Mon Sep 17 00:00:00 2001
+From: Starwey <moonbite233@gmail.com>
+Date: Thu, 26 Nov 2026 02:42:32 +0800
+Subject: [PATCH 2/2] feat: generate transactional codecs for bounded blob
+ messages
+
+---
+ src/codegen.rs        |   1 +
+ src/codegen/blob.rs   | 103 ++++++++++++++++++++++++++++++++++++++++++
+ src/codegen/engine.rs |  20 ++++++--
+ tests/codec_plan.rs   |  47 +++++++++++++++++++
+ tests/composition.rs  |   2 +-
+ 5 files changed, 167 insertions(+), 6 deletions(-)
+ create mode 100644 src/codegen/blob.rs
+
+diff --git a/src/codegen.rs b/src/codegen.rs
+index d49aace..2537df9 100644
+--- a/src/codegen.rs
++++ b/src/codegen.rs
+@@ -11,6 +11,7 @@ use crate::{
+     semantic::{ResolvedType, SemanticModel, Symbol},
+ };
+ 
++mod blob;
+ mod descriptor;
+ mod engine;
+ mod fixed;
+diff --git a/src/codegen/blob.rs b/src/codegen/blob.rs
+new file mode 100644
+index 0000000..91f6016
+--- /dev/null
++++ b/src/codegen/blob.rs
+@@ -0,0 +1,103 @@
++// SPDX-License-Identifier: Apache-2.0
++//! Tagged payloads with a short unsigned header and a single bounded blob.
++use super::{MessageDirections, Symbols, c_identifier, c_type, plan::MessagePlan, type_name};
++use crate::{ast::Cardinality, codec_plan::CodecProfile, semantic::ResolvedType};
++use std::fmt::Write;
++
++pub(super) fn supports(p: &MessagePlan<'_>) -> bool {
++    p.profile == CodecProfile::SchemaV1
++        && p.message.fields.len() <= 4
++        && p.message
++            .fields
++            .iter()
++            .filter(|f| f.ty == ResolvedType::Bytes)
++            .count()
++            == 1
++        && p.message.fields.iter().all(|f| {
++            f.cardinality == Cardinality::Required
++                && f.default.is_none()
++                && (matches!(f.ty, ResolvedType::Uint32 | ResolvedType::Uint64)
++                    || (f.ty == ResolvedType::Bytes && f.max_length.is_some()))
++        })
++}
++
++pub(super) fn source(p: &MessagePlan<'_>, dir: MessageDirections, syms: &Symbols) -> String {
++    let name = syms.message_name(p.message);
++    let ty = type_name(&p.message.name);
++    let storage = syms.storage;
++    let fields: Vec<_> = p
++        .message
++        .fields
++        .iter()
++        .map(|f| c_identifier(&f.name))
++        .collect();
++    let blob_idx = p
++        .message
++        .fields
++        .iter()
++        .position(|f| f.ty == ResolvedType::Bytes)
++        .unwrap();
++    let blob = &fields[blob_idx];
++    let max = p.message.fields[blob_idx].max_length.unwrap();
++    let mut s = format!("{storage}void {name}_clear({ty}_t *v) {{\n  if (!v) return;\n");
++    for (i, f) in fields.iter().enumerate() {
++        let member = if i == blob_idx { ".length" } else { "" };
++        writeln!(s, "  v->{f}{member} = 0U;").unwrap();
++    }
++    s.push_str("}\n");
++    if dir.encode {
++        writeln!(s, "{storage}size_t {name}_encoded_size(const {ty}_t *v) {{\n  if (!v || v->{blob}.length > {max}U) return SIZE_MAX;").unwrap();
++        let mut terms = vec![format!(
++            "{}U",
++            p.keys.iter().map(|k| k.length).sum::<usize>()
++        )];
++        for (i, f) in fields.iter().enumerate() {
++            if i == blob_idx {
++                terms.push(format!("wl_codec_vsize(v->{f}.length) + v->{f}.length"));
++            } else {
++                terms.push(format!("wl_codec_vsize(v->{f})"));
++            }
++        }
++        writeln!(s, "  return {};\n}}", terms.join(" + ")).unwrap();
++        writeln!(s, "{storage}wl_codec_status_t {name}_encode(const {ty}_t *v, uint8_t *out, size_t cap, size_t *len) {{\n  size_t n = {name}_encoded_size(v);\n  if (n == SIZE_MAX || !out || !len) return WL_CODEC_ERR_INVALID_VALUE;\n  if (n > cap) return WL_CODEC_ERR_CAPACITY;\n  uint8_t *cursor = out;").unwrap();
++        for (i, f) in fields.iter().enumerate() {
++            for b in &p.keys[i].bytes[..p.keys[i].length] {
++                writeln!(s, "  *cursor++ = 0x{b:02x}U;").unwrap();
++            }
++            if i == blob_idx {
++                writeln!(s,"  cursor = wl_codec_putv(cursor, v->{f}.length);\n  memcpy(cursor, v->{f}.data, v->{f}.length);\n  cursor += v->{f}.length;").unwrap();
++            } else {
++                writeln!(s, "  cursor = wl_codec_putv(cursor, v->{f});").unwrap();
++            }
++        }
++        s.push_str("  *len = n;\n  return WL_CODEC_OK;\n}\n");
++    }
++    if dir.decode {
++        writeln!(s, "{storage}wl_codec_status_t {name}_decode(const uint8_t *input, size_t n, {ty}_t *out) {{\n  if (!out || (!input && n)) return WL_CODEC_ERR_INVALID_VALUE;\n  const uint8_t *cursor = input, *end = n ? input + n : input;\n  const uint8_t *payload = NULL;\n  uint64_t length = 0;\n  unsigned seen = 0;").unwrap();
++        for (i, f) in p.message.fields.iter().enumerate() {
++            if i != blob_idx {
++                writeln!(s, "  {} v{i} = 0;", c_type(&f.ty)).unwrap();
++            }
++        }
++        s.push_str("  while (cursor != end) {\n    uint64_t key;\n    wl_codec_status_t st = wl_codec_getv(&cursor, end, &key);\n    if (st != WL_CODEC_OK) return st;\n    uint64_t number = key >> 3;\n    unsigned wire = (unsigned)(key & 7U);\n    if (!number || number > UINT16_MAX || (wire != 0 && wire != 1 && wire != 2 && wire != 5)) return WL_CODEC_ERR_MALFORMED;\n    switch ((uint16_t)number) {\n");
++        for (i, f) in p.message.fields.iter().enumerate() {
++            let bit = 1 << i;
++            writeln!(s, "    case {}U: {{\n      if (wire != {}U) return WL_CODEC_ERR_WIRE_TYPE;\n      if (seen & {bit}U) return WL_CODEC_ERR_DUPLICATE_FIELD;\n      seen |= {bit}U;", f.number, p.keys[i].wire).unwrap();
++            if i == blob_idx {
++                writeln!(s,"      st = wl_codec_getv(&cursor, end, &length);\n      if (st != WL_CODEC_OK) return st;\n      if (length > {max}U) return WL_CODEC_ERR_INVALID_VALUE;\n      if (length > (size_t)(end - cursor)) return WL_CODEC_ERR_MALFORMED;\n      payload = cursor;\n      cursor += (size_t)length;").unwrap();
++            } else {
++                super::fixed::emit_scalar_read(&mut s, f, &format!("v{i}"), "      ", false);
++            }
++            s.push_str("      break;\n    }\n");
++        }
++        writeln!(s, "    default:\n      st = wl_codec_skip(&cursor, end, (uint8_t)wire);\n      if (st != WL_CODEC_OK) return st;\n    }}\n  }}\n  if (seen != {}U) return WL_CODEC_ERR_MISSING_REQUIRED_FIELD;\n  if (length) {{\n    uintptr_t dst = (uintptr_t)out->{blob}.data, src = (uintptr_t)payload;\n    if ((dst < src ? src - dst : dst - src) >= length) memcpy(out->{blob}.data, payload, (size_t)length);\n    else memmove(out->{blob}.data, payload, (size_t)length);\n  }}\n  out->{blob}.length = (size_t)length;", (1 << fields.len())-1).unwrap();
++        for (i, f) in fields.iter().enumerate() {
++            if i != blob_idx {
++                writeln!(s, "  out->{f} = v{i};").unwrap();
++            }
++        }
++        s.push_str("  return WL_CODEC_OK;\n}\n");
++    }
++    s.push('\n');
++    s
++}
+diff --git a/src/codegen/engine.rs b/src/codegen/engine.rs
+index 8bbe7c0..6138d88 100644
+--- a/src/codegen/engine.rs
++++ b/src/codegen/engine.rs
+@@ -2,8 +2,8 @@
+ use std::collections::{BTreeSet, HashMap};
+ 
+ use super::{
+-    MessageDirections, Symbols, c_identifier, c_type, descriptor, fixed, packed, plan::MessagePlan,
+-    positional, type_name,
++    MessageDirections, Symbols, blob, c_identifier, c_type, descriptor, fixed, packed,
++    plan::MessagePlan, positional, type_name,
+ };
+ use crate::{
+     ast::Cardinality,
+@@ -15,6 +15,7 @@ use crate::{
+ enum Kind {
+     DirectFixed(usize),
+     DirectPacked,
++    DirectBlob,
+     GenericPositional,
+     GenericTagged,
+ }
+@@ -67,6 +68,14 @@ pub(super) fn emit_source(
+                 idx
+             };
+             kinds.push(Kind::DirectFixed(idx));
++        } else if blob::supports(plan)
++            && codecs.messages[&plan.message.id]
++                .max_encoded_size
++                .is_some_and(|max| max < u64::from(u16::MAX))
++        {
++            // Direct size expressions must not wrap or collide with SIZE_MAX
++            // on a conforming target with 16-bit size_t.
++            kinds.push(Kind::DirectBlob);
+         } else if plan.profile == CodecProfile::SchemaV1 && plan.packed.is_some() {
+             kinds.push(Kind::DirectPacked);
+         } else if plan.profile == CodecProfile::PositionalV1 {
+@@ -85,7 +94,7 @@ pub(super) fn emit_source(
+     let uses_generic_desc = |id: u16| -> bool {
+         let dir = directions.get(&id).copied().unwrap_or_default();
+         match kind_by_id[&id] {
+-            Kind::DirectFixed(_) | Kind::GenericPositional => false,
++            Kind::DirectFixed(_) | Kind::DirectBlob | Kind::GenericPositional => false,
+             Kind::DirectPacked => dir.decode,
+             Kind::GenericTagged => true,
+         }
+@@ -101,7 +110,7 @@ pub(super) fn emit_source(
+         let emits_fields = match kind {
+             Kind::GenericTagged => dir.encode || dir.decode,
+             Kind::DirectPacked => dir.decode,
+-            Kind::DirectFixed(_) | Kind::GenericPositional => false,
++            Kind::DirectFixed(_) | Kind::DirectBlob | Kind::GenericPositional => false,
+         };
+         if emits_fields {
+             for field in &plan.message.fields {
+@@ -138,7 +147,7 @@ pub(super) fn emit_source(
+         // descriptor before the wrappers that reference it.
+         if needed_desc.contains(&plan.message.id) {
+             let emit_fields = match kind {
+-                Kind::GenericTagged => true,
++                Kind::GenericTagged | Kind::DirectBlob => true,
+                 Kind::GenericPositional => true,
+                 Kind::DirectPacked => dir.decode || plan.profile == CodecProfile::PositionalV1,
+                 Kind::DirectFixed(_) => plan.profile == CodecProfile::PositionalV1,
+@@ -161,6 +170,7 @@ pub(super) fn emit_source(
+                 let shape = fixed::shape_name(*shape_idx);
+                 source.push_str(&fixed::wrappers(plan, &shape, dir, symbols));
+             }
++            Kind::DirectBlob => source.push_str(&blob::source(plan, dir, symbols)),
+             Kind::DirectPacked => {
+                 source.push_str(&packed::source(plan, symbols, dir).expect("packed plan"));
+             }
+diff --git a/tests/codec_plan.rs b/tests/codec_plan.rs
+index 33856de..e6fa221 100644
+--- a/tests/codec_plan.rs
++++ b/tests/codec_plan.rs
+@@ -580,3 +580,50 @@ int main(void) {
+     schema.push_str("uint8 overflow @id(65535); }");
+     assert!(analyze_schema(&parse_schema(&schema).unwrap()).is_err());
+ }
++
++#[test]
++fn bounded_blob_commits_only_after_validating_all_fields() {
++    let source = compile(
++        "version 1;
++      message Block @id(1) { uint32 seq @id(1); bytes<64> data @id(24); uint64 clock @id(300); }",
++        r#"
++#include <assert.h>
++#include "plan.c"
++int main(void) {
++  block_t v, got;
++  block_clear(&v);
++  v.seq = UINT32_MAX;
++  v.clock = UINT64_MAX;
++  v.data.length = 64;
++  memset(v.data.data, 0xa1, 64);
++  uint8_t wire[128]; size_t n = 0;
++  assert(block_encode(&v, wire, sizeof wire, &n) == WL_CODEC_OK);
++  assert(n == block_encoded_size(&v));
++  assert(block_encode(&v, wire, n-1, &n) == WL_CODEC_ERR_CAPACITY);
++  assert(block_decode(wire, n, &got) == WL_CODEC_OK);
++  assert(got.seq == v.seq && got.clock == v.clock && got.data.length == 64 && !memcmp(got.data.data, v.data.data, 64));
++  memset(&got, 0x7e, sizeof got);
++  uint8_t before[sizeof got]; memcpy(before, &got, sizeof got);
++  for (size_t i = 0; i < n; ++i) {
++    assert(block_decode(wire, i, &got) != WL_CODEC_OK);
++    assert(!memcmp(before, &got, sizeof got));
++  }
++  wire[n] = 8; wire[n+1] = 0;
++  assert(block_decode(wire, n+2, &got) == WL_CODEC_ERR_DUPLICATE_FIELD);
++  assert(!memcmp(before, &got, sizeof got));
++  const uint8_t shuffled[] = {0xe0,0x12,5, 0xc2,1,1,42, 0x70,9, 8,7};
++  assert(block_decode(shuffled, sizeof shuffled, &got) == WL_CODEC_OK);
++  assert(got.clock == 5 && got.seq == 7 && got.data.length == 1 && got.data.data[0] == 42);
++  const uint8_t overlap[] = {0xc2,1,8,1,2,3,4,5,6,7,8, 8,9, 0xe0,0x12,10};
++  memcpy(got.data.data, overlap, sizeof overlap);
++  assert(block_decode(got.data.data, sizeof overlap, &got) == WL_CODEC_OK);
++  assert(got.seq == 9 && got.clock == 10 && got.data.length == 8);
++  assert(!memcmp(got.data.data, overlap+3, 8));
++  v.data.length = 65;
++  assert(block_encoded_size(&v) == SIZE_MAX);
++  assert(block_encode(&v, wire, sizeof wire, &n) == WL_CODEC_ERR_INVALID_VALUE);
++  return 0;
++}"#,
++    );
++    assert!(!source.contains("wl_codec_decode(&block_desc"));
++}
+diff --git a/tests/composition.rs b/tests/composition.rs
+index 724c95b..7dc2fff 100644
+--- a/tests/composition.rs
++++ b/tests/composition.rs
+@@ -46,7 +46,7 @@ fn diamond_imports_are_relative_deduplicated_and_wire_equivalent() {
+     let codec = generate_c(&model, "product").unwrap();
+     assert!(codec.source.contains("arm_decode"));
+     assert!(codec.source.contains("wlc_scalar_shape_0"));
+-    assert!(codec.source.contains("WL_CODEC_KIND_INLINE_BYTES"));
++    assert!(codec.header.contains("uint8_t data[512]"));
+     assert!(!codec.source.contains("WL_CODEC_KIND_STRING"));
+     let output = Command::new(env!("CARGO_BIN_EXE_wlc"))
+         .arg("dependencies")

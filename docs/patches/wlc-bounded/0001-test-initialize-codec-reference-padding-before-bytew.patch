@@ -1,0 +1,37 @@
+From 67e86cbeff5a229dfe271dfd211023df2d370eb1 Mon Sep 17 00:00:00 2001
+From: Starwey <moonbite233@gmail.com>
+Date: Thu, 26 Nov 2026 02:41:55 +0800
+Subject: [PATCH 1/2] test: initialize codec reference padding before bytewise
+ comparison
+
+---
+ tests/fixtures/codec_cursor.c.in           | 2 ++
+ tests/fixtures/codec_lookup_reference.c.in | 2 ++
+ 2 files changed, 4 insertions(+)
+
+diff --git a/tests/fixtures/codec_cursor.c.in b/tests/fixtures/codec_cursor.c.in
+index fb80b9b..4ef5f44 100644
+--- a/tests/fixtures/codec_cursor.c.in
++++ b/tests/fixtures/codec_cursor.c.in
+@@ -8,6 +8,8 @@ static void check(const wl_codec_desc_t *d, void *a, void *b, size_t size,
+                   const uint8_t *wire, size_t n) {
+   _Alignas(max_align_t) uint8_t scratch[4096];
+   assert(size <= sizeof(scratch));
++  /* The bytewise oracle also compares padding and unused inline capacity. */
++  memset(scratch, 0xA5, size);
+   memset(a, 0xA5, size); memset(b, 0xA5, size);
+   int ar = wl_codec_decode(d, wire, n, a, scratch);
+   int br = reference_decode(d, wire, n, b);
+diff --git a/tests/fixtures/codec_lookup_reference.c.in b/tests/fixtures/codec_lookup_reference.c.in
+index cd7b2f4..5f9eb3b 100644
+--- a/tests/fixtures/codec_lookup_reference.c.in
++++ b/tests/fixtures/codec_lookup_reference.c.in
+@@ -139,6 +139,8 @@ static wl_codec_status_t reference_decode(const wl_codec_desc_t *d,
+   bool seen[WL_CODEC_MAX_FIELDS] = {false};
+   _Alignas(max_align_t) uint8_t scratch[4096];
+   assert(d->struct_size <= sizeof(scratch));
++  /* The bytewise oracle also compares padding and unused inline capacity. */
++  memset(scratch, 0xA5, d->struct_size);
+   if (d->has_repeated != 0U) memcpy(scratch, out, d->struct_size);
+   wl_codec_clear(d, scratch);
+   uint8_t *base = scratch;
