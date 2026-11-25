@@ -20,7 +20,7 @@ Wirelink 与同类通信库在常见应用场景下的**横向**性能对比。�
 | 组 | 传输 | 已实现 | 场景 |
 | --- | --- | --- | --- |
 | x86 Linux 本机 | 各库惯用 loopback | `raw_udp`（UDP 下限）、`nanopb`（UDP + 8 B 信封）、`wirelink`（UDP + 生成节点）、`libcsp`（UDP + CSP CRC32）、`zenoh_pico`（TCP peer）、`erpc`（TCP + CRC16）、`zmq`（TCP + nanopb） | S1–S4 |
-| ESP32-S3 双板 | UART1（921600 / 3M baud） | `empty`（基线）、`raw_uart`（UART IRQ 下限）、`wirelink_irq`、`wirelink_dma` | S10 已测，S1–S4 就绪 |
+| ESP32-S3 双板 | UART1（921600 / 3M baud） | `empty`（基线）、`raw_uart`（UART IRQ 下限）、`wirelink_irq`、`wirelink_dma` | S1–S4、S10 已测（Zephyr `main` + PR #127119/#127125） |
 
 ## 快速开始（仅主机，不需要 west）
 
@@ -53,6 +53,18 @@ west blobs fetch hal_espressif
 ```
 
 `zephyr/`、`modules/`、`deps/` 都被 git 忽略。
+
+### 临时基准基线（Zephyr `main` + PR #127119/#127125）
+
+在上游合入 ESP32 UART 修复之前，ESP32-S3 双板基准统一在本地分支 `bench/esp32-uart-pr-a-b` 上叠加 PR #127119（`esp32-uart-err-check.patch`）与 PR #127125（`esp32-uart-async-perf.patch`）：
+
+```sh
+git -C zephyr checkout -B bench/esp32-uart-pr-a-b manifest-rev
+git -C zephyr apply --check ../wirelink/adapters/zephyr/patches/esp32-uart-err-check.patch
+git -C zephyr apply ../wirelink/adapters/zephyr/patches/esp32-uart-err-check.patch
+git -C zephyr apply --check ../wirelink/adapters/zephyr/patches/esp32-uart-async-perf.patch
+git -C zephyr apply ../wirelink/adapters/zephyr/patches/esp32-uart-async-perf.patch
+```
 
 ### 双板 UART 构建、静态占用与实测
 

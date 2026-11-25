@@ -18,6 +18,10 @@ manifest:
 
   projects:
     # Track Zephyr main during development so firmware builds against upstream.
+    # ESP32-S3 UART benchmark baseline temporarily applies upstream PR #127119
+    # (esp32-uart-err-check.patch) and PR #127125 (esp32-uart-async-perf.patch)
+    # from ../wirelink/adapters/zephyr/patches/ on local branch
+    # `bench/esp32-uart-pr-a-b` until merged upstream.
     - name: zephyr
       remote: zephyrproject-rtos
       revision: main

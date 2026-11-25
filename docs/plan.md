@@ -5,7 +5,7 @@
 | 已有能力 | 位置 | 可复用点 |
 | --- | --- | --- |
 | 自身回归基准体系（`bench.py` + `presets.toml` + SPEC：manifest/raw/normalized、A/B/B/A、median/MAD 噪声带） | `wirelink/benchmarks/README-cn.md` | **结果 schema 与方法论直接沿用**，但对比基准不进主仓（AGENTS.md 禁止加冗余门槛/子工程） |
-| ESP32-S3 DevKitC 是唯一固件计时平台，Zephyr 固定 revision | `wirelink/west.yml`、`benchmarks/zephyr/` | 对比固件统一跑 Zephyr，同一 SoC/时钟/编译器 |
+| ESP32-S3 DevKitC 是唯一固件计时平台，Zephyr 跟踪 `main` + 临时 PR #127119/#127125 | `wirelink/west.yml`、`benchmarks/zephyr/` | 对比固件统一跑 Zephyr，同一 SoC/时钟/编译器 |
 | Zephyr 适配器：`uart_dma` / `uart_irq` / `uart_poll` / `udp` / `usb_bulk` | `wirelink/adapters/zephyr` | 对比固件中 Wirelink 侧直接用 |
 | 主机：Asio UDP、Astrial 串口/USB、C++20 绑定、Python SDK | `adapters/`、`bindings/cpp`、`wlc sdk` | 主机端 client/load generator |
 | 已有串口采集脚本 | `wirelink/benchmarks/zephyr/capture_serial.py` | 固件结果回传 |
