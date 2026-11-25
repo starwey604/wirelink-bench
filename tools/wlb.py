@@ -20,6 +20,7 @@ import re
 import selectors
 import shutil
 import signal
+import socket
 import statistics
 import subprocess
 import sys
@@ -28,8 +29,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BUILD = ROOT / "build" / "host"
-IMPLS = ["raw_udp", "nanopb", "wirelink"]  # raw_udp first: it is the floor
+IMPLS = ["raw_udp", "nanopb", "wirelink", "libcsp", "zenoh_pico", "erpc", "zmq"]  # raw_udp first: floor
 FLOOR = "raw_udp"
+IMPL_META = {
+    "raw_udp": ("UDP", "无协议 / +8 B信封 / 物理下限"),
+    "nanopb": ("UDP", "protobuf + 8 B信封 / 尽力而为"),
+    "wirelink": ("UDP", "schema节点 / CRC32 / 显式重试 / 4槽异步"),
+    "libcsp": ("UDP", "CSP v2无连接 + CRC32"),
+    "zenoh_pico": ("TCP", "Zenoh 会话 / Queryable + PubSub"),
+    "erpc": ("TCP", "eRPC IDL + CRC16 / 同步RPC + oneway"),
+    "zmq": ("TCP", "ZeroMQ DEALER-ROUTER / XPUB-SUB + nanopb"),
+}
 
 
 # ---------------------------------------------------------------- fetch -----
@@ -50,9 +60,12 @@ def manifest_projects() -> list[dict[str, str]]:
 
 
 def cmd_fetch(args: argparse.Namespace) -> int:
+    only = set(args.only.split(",")) if args.only else None
     for p in manifest_projects():
         path = p.get("path", "")
         if not path.startswith("deps/") or p.get("remote") != "github":
+            continue
+        if only is not None and p["name"] not in only:
             continue
         dest = ROOT / path
         url = f"https://github.com/{p['repo-path']}"
@@ -69,7 +82,7 @@ def cmd_fetch(args: argparse.Namespace) -> int:
                            check=True)
         print(f"ok    {p['name']:<12} {path:<16} {p['revision'][:12]}")
     wlc = ROOT / "deps" / "wlc"
-    if (wlc / "Cargo.toml").exists():
+    if (only is None or "wlc" in only) and (wlc / "Cargo.toml").exists():
         subprocess.run(["cargo", "build", "--release", "--locked", "--manifest-path",
                         str(wlc / "Cargo.toml")], check=True)
     return 0
@@ -214,6 +227,27 @@ def wait_ready(proc: subprocess.Popen, timeout: float) -> None:
     raise RuntimeError(f"{proc.args[0]} did not become READY: {proc.stderr.read()}")
 
 
+def port_free(port: int) -> bool:
+    """Return True if port can be bound on loopback for both TCP and UDP."""
+    for kind, reuse in ((socket.SOCK_STREAM, True), (socket.SOCK_DGRAM, False)):
+        try:
+            with socket.socket(socket.AF_INET, kind) as s:
+                if reuse:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def pick_port_pair(cur: int, base: int) -> int:
+    for step in range(1, 2001):
+        p = base + (cur - base + step * 2) % 4000
+        if port_free(p) and port_free(p + 1):
+            return p
+    return base + (cur - base + 2) % 4000
+
+
 def run_case(bindir: Path, impl: str, case: dict, port: int, cpus: tuple,
              rt_prio: int | None = None) -> dict:
     srv = [str(bindir / f"{impl}_server")] + wlb_args(case, port, port + 1)
@@ -237,7 +271,12 @@ def run_case(bindir: Path, impl: str, case: dict, port: int, cpus: tuple,
         client = subprocess.run(cli, preexec_fn=cli_pre, timeout=budget, **popen)
     finally:
         server.send_signal(signal.SIGINT)
-    srv_out, srv_err = server.communicate(timeout=10)
+    try:
+        srv_out, srv_err = server.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        server.kill()
+        srv_out, srv_err = server.communicate()
+        raise
     return {"server": last_json(srv_out), "client": last_json(client.stdout),
             "exit": [server.returncode, client.returncode],
             "stderr": (srv_err + client.stderr)[-2000:]}
@@ -293,10 +332,15 @@ def environment(args: argparse.Namespace, scenario_file: Path,
                       if l.startswith("model name")), platform.processor())
     gov = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
     deps = {}
-    for name, key in (("wirelink", "WLB_WIRELINK_DIR"), ("nanopb", "WLB_NANOPB_DIR")):
+    for name, key in (("wirelink", "WLB_WIRELINK_DIR"), ("nanopb", "WLB_NANOPB_DIR"),
+                      ("libcsp", "WLB_LIBCSP_DIR"), ("zenoh_pico", "WLB_ZENOH_PICO_DIR"),
+                      ("erpc", "WLB_ERPC_DIR")):
         if key in cache:
             deps[name] = {"path": cache[key], "rev": git_rev(Path(cache[key])),
                           "dirty": git_dirty(Path(cache[key]))}
+    zmq_ver = first_line(["pkg-config", "--modversion", "libzmq"])
+    if zmq_ver:
+        deps["libzmq"] = {"rev": zmq_ver}
     if "WLB_WLC" in cache:
         wlc = Path(cache["WLB_WLC"])
         deps["wlc"] = {"path": str(wlc), "version": first_line([str(wlc), "--version"]),
@@ -343,12 +387,18 @@ def cmd_run(args: argparse.Namespace) -> int:
     specs = tomllib.loads(scenario_file.read_text())
     selected = [s for s in specs if not args.scenarios or
                 any(s == k or s.startswith(k + "_") for k in args.scenarios.split(","))]
-    impls = args.impls.split(",") if args.impls else IMPLS
     bindir = args.build / "bin"
-    missing = [i for i in impls for r in ("server", "client") if not (bindir / f"{i}_{r}").exists()]
-    if missing:
-        print(f"missing executables in {bindir}: {missing}; run `tools/wlb.py build`")
-        return 2
+    if args.impls:
+        impls = args.impls.split(",")
+        missing = [i for i in impls for r in ("server", "client") if not (bindir / f"{i}_{r}").exists()]
+        if missing:
+            print(f"missing executables in {bindir}: {missing}; run `tools/wlb.py build`")
+            return 2
+    else:
+        impls = [i for i in IMPLS if (bindir / f"{i}_server").exists() and (bindir / f"{i}_client").exists()]
+        if not impls:
+            print(f"no executables in {bindir}; run `tools/wlb.py build`")
+            return 2
     topo = cpu_topology()
     topo_map = {t["cpu"]: t for t in topo}
     auto_s, auto_c = pick_default_cpus(topo)
@@ -381,7 +431,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     # Rotate implementation order per repeat to spread drift.
                     order = impls[rep % len(impls):] + impls[:rep % len(impls)]
                     for impl in order:
-                        port = args.base_port + (port - args.base_port + 2) % 2000
+                        port = pick_port_pair(port, args.base_port)
                         label = (f"{name} {impl:<9} size={case['size']:<5} "
                                  f"win={case['window']:<3} rate={case['rate']:<6} rep={rep}")
                         try:
@@ -464,11 +514,16 @@ def write_summary(out: Path) -> None:
              f"- 绑核：server/publisher → {fmt_cpu('server')}，"
              f"client/subscriber → {fmt_cpu('client')}",
              f"- 每个 case 重复 {manifest['repeat']} 次，表中为各次的**中位数**；"
-             f"传输：本机 UDP loopback（各库惯用传输）",
+             f"各库均使用各自推荐/惯用传输（本机 loopback）",
              "- 版本：" + "，".join(
                  f"{k} `{(v.get('rev') or '?')[:10]}`{'(dirty)' if v.get('dirty') else ''}"
                  for k, v in manifest["deps"].items()),
              ""]
+    lines += ["| 实现 | 传输 | 协议与语义口径 |", "|---|---|---|"]
+    for impl in manifest["impls"]:
+        tr, note = IMPL_META.get(impl, ("—", "—"))
+        lines.append(f"| `{impl}` | {tr} | {note} |")
+    lines.append("")
     groups: dict[tuple, dict[str, list[dict]]] = {}
     for rec in records:
         c = rec["case"]
@@ -552,6 +607,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     f = sub.add_parser("fetch", help="clone host deps (deps/*) at manifest revisions, build WLC")
+    f.add_argument("--only", help="comma-separated project names to fetch (e.g. libcsp,zenoh-pico,erpc)")
     f.set_defaults(fn=cmd_fetch)
     b = sub.add_parser("build", help="configure + build host executables")
     b.add_argument("--build", type=Path, default=DEFAULT_BUILD)
@@ -570,7 +626,7 @@ def main() -> int:
                    help="CPU id for client/subscriber (default: auto same-L3 pair; -1 disables)")
     r.add_argument("--rt-prio", type=int, default=None, metavar="1..99",
                    help="run server/client under Linux SCHED_FIFO at this priority")
-    r.add_argument("--base-port", type=int, default=47000)
+    r.add_argument("--base-port", type=int, default=27000)
     r.add_argument("--max-cstate-latency-us", type=int, metavar="US",
                    help="hold /dev/cpu_dma_latency during the run (0 = no deep C-states)")
     r.add_argument("--out", help="output directory (default results/<run-id>)")

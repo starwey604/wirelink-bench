@@ -1,0 +1,12 @@
+/*! SPDX-License-Identifier: Apache-2.0 */
+/*! eRPC spelling of schema/bench.wl + bench.proto. */
+program bench
+
+interface BenchRpc {
+    Add(in int32 a, in int32 b) -> int32
+    Echo(in binary data) -> binary
+}
+
+interface BenchTelemetry {
+    oneway Sample(in uint32 seq, in uint64 t_ns, in binary data)
+}

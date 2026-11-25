@@ -47,10 +47,21 @@ manifest:
       repo-path: nanopb/nanopb
       revision: cad3c18ef15a663e30e3e43e3a752b66378adec1 # 0.4.9.1
       path: deps/nanopb
-    # Phase 1 (planned): libcsp, zenoh-pico, eRPC.
-    # - name: libcsp     ; repo-path: libcsp/libcsp           ; path: deps/libcsp
-    # - name: zenoh-pico ; repo-path: eclipse-zenoh/zenoh-pico ; path: deps/zenoh-pico
-    # - name: erpc       ; repo-path: EmbeddedRPC/erpc        ; path: deps/erpc
+    - name: libcsp
+      remote: github
+      repo-path: libcsp/libcsp
+      revision: 48f7fb0b57f610bf65bab1aa2d1357c3b9722782 # v2.1
+      path: deps/libcsp
+    - name: zenoh-pico
+      remote: github
+      repo-path: eclipse-zenoh/zenoh-pico
+      revision: 6a881c21dad1f778d0529eb9f297bea339016526 # 1.10.2
+      path: deps/zenoh-pico
+    - name: erpc
+      remote: github
+      repo-path: EmbeddedRPC/erpc
+      revision: e8d5684a920e023a49cec875c04ad05ddc8521e6 # 1.14.0
+      path: deps/erpc
 
     # --- Host-only support ---------------------------------------------------
     - name: asio

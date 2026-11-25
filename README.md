@@ -19,7 +19,7 @@ Wirelink 与同类通信库在常见应用场景下的**横向**性能对比。�
 
 | 组 | 传输 | 已实现 | 场景 |
 | --- | --- | --- | --- |
-| x86 Linux 本机 | UDP loopback | `raw_udp`（下限）、`nanopb`（+8 B 手写信封）、`wirelink`（生成节点 + Wirelink UDP 传输） | S1–S4 |
+| x86 Linux 本机 | 各库惯用 loopback | `raw_udp`（UDP 下限）、`nanopb`（UDP + 8 B 信封）、`wirelink`（UDP + 生成节点）、`libcsp`（UDP + CSP CRC32）、`zenoh_pico`（TCP peer）、`erpc`（TCP + CRC16）、`zmq`（TCP + nanopb） | S1–S4 |
 | ESP32-S3 ↔ 本机 | UART / USB CDC | 待做（Zephyr，固件与主机共用 harness） | — |
 
 ## 快速开始（仅主机，不需要 west）
