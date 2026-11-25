@@ -494,7 +494,9 @@ def case_passed(case: dict, server: dict, client: dict) -> bool:
         return (server["sent"] == client["expected"] == total
                 and 0 < server["injected"] == server["exposed_bytes"] // case["fault_stride"]
                 and len(server["tx_us"]) == len(client["valid_rx_us"]) == total
-                and all(server["tx_us"]))
+                and all(server["tx_us"])
+                and all(client["valid_rx_us"][:case["warmup"]])
+                and not (client["dup"] or client["ooo"]))
     if kind == "telemetry":
         return server["sent"] == client["received"] == total and not (client["lost"] or client["dup"])
     if kind == "mixed" and client["samples_received"] != server["samples_sent"]:
@@ -548,7 +550,7 @@ def write_summary(run_dir: Path, manifest: dict, records: list[dict], footprint:
             combos = sorted({(r["case"]["size"], r["case"]["window"], r["case"]["rate_hz"]) for r in sub})
             if kind in FAULTS:
                 lines += [
-                    "| 实现 | 注入事件 / 暴露字节 | 有效交付 / 发送 | 错误交付 | 恢复间距 p50 (ms) | RX 中断最长 (ms) | 未恢复事件 / 观测截止 / 读超时 |",
+                    "| 实现 | 注入事件 / 暴露字节 | 有效交付 / 发送 | 错误交付 / 重复 / 乱序 | 恢复间距 p50 (ms) | RX 中断最长 (ms) | 未恢复事件 / 观测截止 / 读超时 |",
                     "|---|---:|---:|---:|---:|---:|---:|",
                 ]
                 for im in impls:
@@ -563,11 +565,13 @@ def write_summary(run_dir: Path, manifest: dict, records: list[dict], footprint:
                     exposed = sum(r["server"]["exposed_bytes"] for r in group)
                     sent = sum(r["server"]["sent"] for r in group)
                     false_accept = sum(r["client"]["corrupt"] for r in group)
+                    dup = sum(r["client"]["dup"] for r in group)
+                    ooo = sum(r["client"]["ooo"] for r in group)
                     deadlines = sum(r["client"]["receive_deadline"] for r in group)
                     read_timeouts = (str(sum(r["client"]["read_timeouts"] for r in group))
                                      if all("read_timeouts" in r["client"] for r in group) else "—")
                     lines.append(f"| `{im}` | {injected} / {exposed} | {sum(m['valid'] for m in metrics)} / {sent} | "
-                                 f"{false_accept} | {median} | {longest} | {sum(m['censored'] for m in metrics)} / {deadlines} / {read_timeouts} |")
+                                 f"{false_accept} / {dup} / {ooo} | {median} | {longest} | {sum(m['censored'] for m in metrics)} / {deadlines} / {read_timeouts} |")
                 lines.append("")
                 continue
             if kind == "mixed":
