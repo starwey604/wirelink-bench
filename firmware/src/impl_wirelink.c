@@ -21,6 +21,7 @@ static wl_zephyr_uart_irq_t g_adapter;
 static uint8_t g_rx_fifo[CONFIG_WLB_FW_RX_FIFO_SIZE];
 static uint32_t g_instance_seq;
 static uint32_t g_corrupt_frames;
+static bool g_step_io_error;
 static uint32_t g_tx_busy;
 
 static int map_submit_result(wl_err_t error) {
@@ -131,6 +132,7 @@ static int wl_open(const struct device *uart, uint32_t baud, wlb_kind_t kind) {
   (void)baud;
   (void)kind;
   g_corrupt_frames = 0U;
+  g_step_io_error = false;
   g_tx_busy = 0U;
   ++g_instance_seq;
   if (g_instance_seq == 0U) ++g_instance_seq;
@@ -181,6 +183,10 @@ static int step_once(void) {
   if (err == WL_ERR_WOULD_BLOCK || err == WL_ERR_CORRUPT_PAYLOAD ||
       err == WL_ERR_BAD_FRAME || err == WL_ERR_COBS_DECODE || err == WL_ERR_CRC ||
       err == WL_ERR_FRAME_TOO_LONG || err == WL_ERR_IO) {
+    if (err == WL_ERR_IO) {
+      g_step_io_error = true;
+      return -1;
+    }
     if (err != WL_ERR_WOULD_BLOCK) ++g_corrupt_frames;
     err = WL_OK;
   }
@@ -204,7 +210,8 @@ static void wl_extra(wlb_fw_extra_stats_t *out) {
   wl_zephyr_uart_dma_get_stats(&g_adapter, &st);
   *out = (wlb_fw_extra_stats_t){
       .rx_pauses = 0U,
-      .io_errors = st.errors + (wlb_fault_active() ? 0U : g_corrupt_frames),
+      .io_errors = (st.errors ? st.errors : (uint32_t)g_step_io_error) +
+                   (wlb_fault_active() ? 0U : g_corrupt_frames),
       .frame_rejects = g_corrupt_frames,
       .tx_busy = st.tx_busy + g_tx_busy,
       .wire_rx_bytes = st.published_bytes,
@@ -215,7 +222,8 @@ static void wl_extra(wlb_fw_extra_stats_t *out) {
   wl_zephyr_uart_irq_get_stats(&g_adapter, &st);
   *out = (wlb_fw_extra_stats_t){
       .rx_pauses = st.rx_pauses,
-      .io_errors = st.errors + (wlb_fault_active() ? 0U : g_corrupt_frames),
+      .io_errors = (st.errors ? st.errors : (uint32_t)g_step_io_error) +
+                   (wlb_fault_active() ? 0U : g_corrupt_frames),
       .frame_rejects = g_corrupt_frames,
       .tx_busy = g_tx_busy,
       .wire_rx_bytes = st.rx_bytes,
