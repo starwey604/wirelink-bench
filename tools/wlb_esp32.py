@@ -124,6 +124,9 @@ def cmd_build(args: argparse.Namespace) -> int:
     impls = args.impls.split(",") if args.impls else ALL_IMPLS
     roles = args.roles.split(",") if args.roles else None
     env = zephyr_env()
+    extra = args.extra_conf.resolve() if args.extra_conf else None
+    if extra and not extra.is_file():
+        raise SystemExit(f"missing common Kconfig fragment: {extra}")
     for impl, role in targets_for(impls, roles):
         if impl not in IMPL_META or role not in {"server", "client"}:
             raise SystemExit(f"invalid target: {impl}_{role}")
@@ -143,7 +146,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             "--",
             f"-DWLB_WIRELINK_DIR={wirelink_dir}",
             f"-DWIRELINK_WLC_EXECUTABLE={wlc_bin}",
-            f"-DOVERLAY_CONFIG=conf/{impl}.conf",
+            f"-DOVERLAY_CONFIG=conf/{impl}.conf" + (f";{extra}" if extra else ""),
             f"-DCONFIG_WLB_FW_ROLE_{role.upper()}=y",
             f"-DDTC_OVERLAY_FILE={';'.join(dtc_files)}",
         ]
@@ -224,7 +227,14 @@ def collect_footprint(build_root: Path, impls: list[str] | None = None) -> dict:
     for impl, role in targets_for(selected):
         elf = elf_path(build_root, impl, role)
         if elf.exists():
-            entries[f"{impl}_{role}"] = measure_elf(elf)
+            info = measure_elf(elf)
+            config = elf.parent / ".config"
+            if config.exists():
+                size = re.search(r"^CONFIG_SOC_ESP32S3_INSTRUCTION_CACHE_SIZE=(0x[0-9a-fA-F]+|[0-9]+)$",
+                                 config.read_text(), re.MULTILINE)
+                if size:
+                    info["icache_bytes"] = int(size[1], 0)
+            entries[f"{impl}_{role}"] = info
     base = entries.get("empty_server")
     for name, info in entries.items():
         if base is not None:
@@ -246,6 +256,15 @@ def format_footprint_md(entries: dict[str, dict]) -> str:
             f"| `{name}` | {e['rom_bytes']:,} | {d_rom} | {e['ram_bytes']:,} | {d_ram} | "
             f"{e['flash_text']:,} | {e['iram_text']:,} | {e['dram_bss']:,} | {heap} |"
         )
+    if entries and all("icache_bytes" in e for e in entries.values()):
+        groups = {}
+        for name, info in entries.items():
+            groups.setdefault(info["icache_bytes"] // 1024, []).append(name)
+        if len(groups) == 1:
+            lines.append(f"\n所有列出镜像的指令缓存：{next(iter(groups))} KiB（不计入静态 RAM）。")
+        else:
+            detail = "；".join(f"{size} KiB: {', '.join(names)}" for size, names in groups.items())
+            lines.append(f"\n混合指令缓存配置，比较时须区分：{detail}。")
     return "\n".join(lines)
 
 
@@ -758,6 +777,7 @@ def main() -> int:
     pb.add_argument("--impls", default=None)
     pb.add_argument("--roles", default=None)
     pb.add_argument("--pristine", action="store_true")
+    pb.add_argument("--extra-conf", type=Path, help="apply the same Kconfig fragment to every selected firmware image")
 
     pf = sub.add_parser("footprint")
     pf.add_argument("--build", type=Path, default=DEFAULT_BUILD)

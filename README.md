@@ -89,6 +89,13 @@ python3 tools/wlb_esp32.py run --server-port /dev/ttyACM0 --client-port /dev/tty
 
 `run` 使用已构建镜像，不在采集期间重编译；源代码或配置更改后先执行 `build`。
 
+若优先考虑 DMA 小包性能，且每块板能多留 16 KiB 片内 SRAM 给指令缓存，可在独立目录构建 32 KiB 配置。空镜像、所有协议栈及两个角色都用同一配置，S10 静态 ΔRAM 不含硬件的缓存预留。默认构建仍是 16 KiB，便于重现原基线。
+
+```sh
+python3 tools/wlb_esp32.py build --build build/esp32s3-perf --extra-conf firmware/conf/icache32.conf
+python3 tools/wlb_esp32.py run --build build/esp32s3-perf --server-port /dev/ttyACM0 --client-port /dev/ttyACM1 --repeat 3
+```
+
 此工作区固定版 ESP32-S3 驱动的 DMA 配置使用 `CONFIG_WLB_FW_DMA_TIMEOUT_US=0`：保留 UHCI 硬件空闲或满槽事件，不再周期唤醒 workqueue 查询 RX 计数。这里的 0 与 `SYS_FOREVER_US` 不同，后者会禁用硬件空闲 EOF。复现最初的 200 µs 软件定时器对照时，在 DMA 固件配置中将其改为 200 并重新构建。
 
 要复现有界 `bytes<N>` 消息的 ROM 对照，按[独立构建 WLC](docs/patches/wlc-bounded/README.md)应用补丁并通过 `build --wlc` 指定编译器。其它实现保持同一工具链和优化等级。
