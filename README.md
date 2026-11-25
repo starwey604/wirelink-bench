@@ -89,6 +89,8 @@ python3 tools/wlb_esp32.py run --server-port /dev/ttyACM0 --client-port /dev/tty
 
 `run` 使用已构建镜像，不在采集期间重编译；源代码或配置更改后先执行 `build`。
 
+此工作区固定版 ESP32-S3 驱动的 DMA 配置使用 `CONFIG_WLB_FW_DMA_TIMEOUT_US=0`：保留 UHCI 硬件空闲或满槽事件，不再周期唤醒 workqueue 查询 RX 计数。这里的 0 与 `SYS_FOREVER_US` 不同，后者会禁用硬件空闲 EOF。复现最初的 200 µs 软件定时器对照时，在 DMA 固件配置中将其改为 200 并重新构建。
+
 ## 目录
 
 ```text
