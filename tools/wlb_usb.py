@@ -5,6 +5,7 @@
 Commands:
   build      Build baseline + all USB Bulk and USB CDC-ACM firmwares
   footprint  Measure static Flash/RAM (S10) from built ELFs and check heap usage
+  codeloc    Measure handwritten integration SLOC (S12)
   flash      Flash one implementation onto target board
   run        Flash, execute S1–S4 & S6 USB matrix against host clients, and write report
   report     Rebuild summary.md from an existing results/*-usb-* run directory
@@ -25,6 +26,9 @@ import sys
 import time
 import tomllib
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from wlb_code_metrics import add_codeloc_parser, collect_code_metrics, format_code_metrics_md
 
 ROOT = Path(__file__).resolve().parent.parent
 FW_DIR = ROOT / "firmware"
@@ -735,7 +739,8 @@ def case_passed(case: dict, server: dict, client: dict) -> bool:
     return client["lat_us"]["n"] == case["count"]
 
 
-def write_summary(run_dir: Path, manifest: dict, records: list[dict], footprint: dict) -> None:
+def write_summary(run_dir: Path, manifest: dict, records: list[dict], footprint: dict,
+                  code_metrics: dict | None = None) -> None:
     by_key: dict[tuple, list[tuple[dict, dict]]] = {}
     for rec in records:
         c = rec["case"]
@@ -757,6 +762,8 @@ def write_summary(run_dir: Path, manifest: dict, records: list[dict], footprint:
     lines.append(f"- 完成 {len(records)} 组，全部通过：{passed}/{len(records)}。\n")
     if footprint:
         lines += ["## S10 静态内存与堆使用\n", format_footprint_md(footprint), ""]
+    if code_metrics is not None:
+        lines += ["## S12 接入代码量（SLOC）\n", format_code_metrics_md(code_metrics), ""]
 
     impls = manifest["impls"]
     lines += [
@@ -904,6 +911,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     run_dir.mkdir(parents=True, exist_ok=False)
     footprint = collect_footprint(args.board, build_root)
     (run_dir / "footprint.json").write_text(json.dumps(footprint, indent=2) + "\n")
+    code_metrics = collect_code_metrics("usb", BENCH_IMPLS, board=args.board)
+    (run_dir / "code_metrics.json").write_text(json.dumps(code_metrics, indent=2, ensure_ascii=False) + "\n")
 
     usb_speeds: dict[str, int] = {}
     manifest = {
@@ -964,7 +973,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     finally:
         raw_file.close()
 
-    write_summary(run_dir, manifest, records, footprint)
+    write_summary(run_dir, manifest, records, footprint, code_metrics)
     print(f"\nwrote {run_dir / 'summary.md'}")
     return 0 if all_ok else 1
 
@@ -974,7 +983,10 @@ def cmd_report(args: argparse.Namespace) -> int:
     manifest = json.loads((run_dir / "manifest.json").read_text())
     footprint = json.loads((run_dir / "footprint.json").read_text()) if (run_dir / "footprint.json").exists() else {}
     records = [json.loads(l) for l in (run_dir / "raw.jsonl").read_text().splitlines() if l.strip()]
-    write_summary(run_dir, manifest, records, footprint)
+    path = run_dir / "code_metrics.json"
+    code_metrics = (json.loads(path.read_text()) if path.exists() else
+                    collect_code_metrics("usb", BENCH_IMPLS, board=manifest.get("board_profile", "esp32s3")))
+    write_summary(run_dir, manifest, records, footprint, code_metrics)
     print(f"wrote {run_dir / 'summary.md'}")
     return 0
 
@@ -982,6 +994,7 @@ def cmd_report(args: argparse.Namespace) -> int:
 def main() -> int:
     p = argparse.ArgumentParser(description="wirelink-bench USB (ESP32-S3 / FRDM-MCXN947) tool")
     sub = p.add_subparsers(dest="cmd", required=True)
+    add_codeloc_parser(sub, "usb")
 
     pb = sub.add_parser("build")
     pb.add_argument("--board", choices=sorted(BOARD_PROFILES), default="esp32s3")
@@ -1024,6 +1037,8 @@ def main() -> int:
     prep.add_argument("run_dir", type=Path)
 
     args = p.parse_args()
+    if args.cmd == "codeloc":
+        return args.fn(args)
     return {
         "build": cmd_build,
         "footprint": cmd_footprint,

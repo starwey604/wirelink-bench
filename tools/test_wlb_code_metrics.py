@@ -1,0 +1,165 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Run with python3 -m unittest discover -s tools."""
+import tempfile
+import unittest
+from pathlib import Path
+from textwrap import dedent
+
+import wlb_code_metrics as metrics
+
+
+class CodeMetricsTest(unittest.TestCase):
+    def fixture(self, filename, text):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / filename
+        path.write_text(dedent(text).lstrip("\n"))
+        return path
+
+    def test_role_union_inside_opaque_conditions(self):
+        path = self.fixture("impl.c", r"""
+            #ifdef __cplusplus
+            const char *url = "http://host/\"/*literal*/"; // comment
+            #else
+            char quote = '\''; /* comment
+                still a comment */
+            #endif
+            #if DT_HAS_ALIAS(bench_uart)
+            #if (defined(CONFIG_WLB_FW_ROLE_SERVER) && 2) || \
+                !defined(CONFIG_WLB_FW_TRANSPORT_USB)
+              server_or_uart();
+            #elif CONFIG_WLB_FW_USB_CDC
+              cdc_client();
+            #else
+              bulk_client();
+              bulk_only();
+            #endif
+            #else
+              no_alias();
+            #endif
+            #ifndef CONFIG_WLB_FW_IMPL_WIRELINK_DMA
+              no_dma();
+            #endif
+        """)
+        server = {metrics.FW + "ROLE_SERVER": True, metrics.FW + "TRANSPORT_USB": True}
+        client = {metrics.FW + "TRANSPORT_USB": True}
+        # Five opaque __cplusplus lines, four DT lines, one non-DMA line,
+        # then either one server line or two bulk client lines.
+        self.assertEqual(metrics.count_c_sloc(path, [server]), 11)
+        self.assertEqual(metrics.count_c_sloc(path, [client]), 12)
+        self.assertEqual(metrics.count_c_sloc(path, [server, client]), 13)
+        cdc = {**client, metrics.FW + "USB_CDC": True}
+        self.assertEqual(metrics.count_c_sloc(path, [server, cdc]), 12)
+
+    def test_known_selector_constrains_an_opaque_condition(self):
+        path = self.fixture("mixed.c", """
+            #if CONFIG_WLB_FW_ROLE_SERVER && DT_HAS_ALIAS(bench_uart)
+              conditional_server();
+            #else
+              fallback();
+            #endif
+        """)
+        self.assertEqual(metrics.count_c_sloc(path, [{}]), 1)
+        self.assertEqual(metrics.count_c_sloc(path, [{metrics.FW + "ROLE_SERVER": True}]), 5)
+
+    def test_only_harness_kconfig_assignments_are_excluded(self):
+        path = self.fixture("usb.conf", """
+            # comment
+            CONFIG_WLB_FW_IMPL_RAW_CDC=y
+            CONFIG_WIRELINK=n # workspace override
+            CONFIG_WIRELINK_ZEPHYR_USB_BULK_DEVICE=n
+            CONFIG_SAMPLE_USBD_PRODUCT="sample#1" # product
+            CONFIG_WLB_FW_RX_FIFO_SIZE=123
+        """)
+        self.assertEqual(metrics.config_sloc(path), 3)
+        self.assertIn('"sample#1"', metrics.source_lines(path)[4])
+
+    def test_host_cmake_multiline_target_ownership(self):
+        path = self.fixture("CMakeLists.txt", """
+            add_library(wlb_usb_host STATIC a.c)
+            target_include_directories(wlb_usb_host PUBLIC .)
+            if(TARGET Wirelink::astrial_usb)
+              wlb_executable(usb_wirelink_bulk_client
+                client.cpp)
+              target_link_libraries(usb_wirelink_bulk_client PRIVATE Wirelink::astrial_usb)
+            endif()
+            wlb_executable(usb_raw_bulk_client raw.c)
+            target_link_libraries(usb_raw_bulk_client
+              PRIVATE wlb_usb_host)
+        """)
+        self.assertEqual(metrics.host_cmake(path, "usb_wirelink_bulk_client"), 3)
+        self.assertEqual(metrics.host_cmake(path, "usb_raw_bulk_client"), 5)
+
+    def test_usb_bootstrap_excludes_other_transport_blocks(self):
+        path = self.fixture("main.c", """
+            #if defined(CONFIG_WLB_FW_TRANSPORT_USB)
+            shared_test_loop();
+            #endif
+            #if defined(CONFIG_WLB_FW_IMPL_WIRELINK_USB_BULK)
+            #include "native.h"
+            #elif defined(CONFIG_WLB_FW_TRANSPORT_USB)
+            #include "sample.h"
+            static void cb(void);
+            #endif
+            int main(void) {
+            #if defined(CONFIG_WLB_FW_IMPL_WIRELINK_USB_BULK)
+              init_native();
+            #elif defined(CONFIG_WLB_FW_TRANSPORT_USB)
+              init_sample(cb);
+            #endif
+              return run_tests();
+            }
+        """)
+        env = {metrics.FW + "TRANSPORT_USB": True}
+        self.assertEqual(metrics.usb_bootstrap(path, [env]), 3)
+        env[metrics.FW + "IMPL_WIRELINK_USB_BULK"] = True
+        self.assertEqual(metrics.usb_bootstrap(path, [env]), 2)
+
+    def test_firmware_cmake_scopes_and_role_union(self):
+        path = self.fixture("CMakeLists.txt", """
+            project(shared)
+            if(CONFIG_WLB_FW_IMPL_ERPC OR CONFIG_WLB_FW_IMPL_ERPC_CDC OR CONFIG_CPP)
+              project(cxx)
+            else()
+              project(c)
+            endif()
+            if(CONFIG_WLB_FW_TRANSPORT_USB AND NOT CONFIG_WLB_FW_IMPL_WIRELINK_USB_BULK)
+              include(sample_usbd)
+            endif()
+            if(CONFIG_WLB_FW_IMPL_EMPTY)
+              add_library(empty)
+            elseif(CONFIG_WLB_FW_IMPL_ERPC)
+              if(NOT DEFINED GENERATOR)
+                set(GENERATOR default)
+              endif()
+              if(CONFIG_WLB_FW_ROLE_SERVER)
+                target_sources(app PRIVATE server.cpp)
+              else()
+                target_sources(app PRIVATE client.cpp)
+              endif()
+            endif()
+        """)
+        env = {metrics.FW + "IMPL_EMPTY": False, metrics.FW + "IMPL_ERPC": True,
+               metrics.FW + "IMPL_ERPC_CDC": False, "CONFIG_CPP": True,
+               metrics.FW + "IMPL_WIRELINK_USB_BULK": False, metrics.FW + "TRANSPORT_USB": False}
+        roles = [{**env, metrics.FW + "ROLE_SERVER": r} for r in (True, False)]
+        self.assertEqual(metrics.firmware_cmake(path, roles), 6)
+        self.assertEqual(metrics.firmware_cmake(path, [{**roles[0], metrics.FW + "TRANSPORT_USB": True}]), 6)
+
+    def test_file_breakdown_and_board_selection(self):
+        data = metrics.collect_code_metrics("all", board="mcxn947")
+        for suite in data["suites"]:
+            for row in suite["rows"]:
+                with self.subTest(suite=suite["suite"], impl=row["impl"]):
+                    files = row["files"]
+                    self.assertEqual(len({f["path"] for f in files}), len(files))
+                    for col, count in row["counts"].items():
+                        self.assertEqual(count, sum(f["sloc"] for f in files if f["category"] == col))
+                    self.assertEqual(row["total"], sum(f["sloc"] for f in files))
+                    if suite["suite"] == "usb":
+                        kind = "cdc" if row["impl"].endswith("_cdc") else "bulk"
+                        self.assertIn(f"firmware/overlays/mcxn947_usb_{kind}.overlay", [f["path"] for f in files])
+
+
+if __name__ == "__main__":
+    unittest.main()

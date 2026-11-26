@@ -73,7 +73,7 @@ Wirelink 定位：**schema 驱动 + C11 零堆 + MCU↔上位机 + RPC 与遥测
 | S9 | **启动/建链** | 上电即用 | 冷启动→首个 RPC 成功 | 时间（micro-ROS/zenoh 需会话握手，差异显著） |
 | S10 | **资源占用**（静态） | 选型 | 同一 schema 的 client+server | Flash/RAM（`.text/.data/.bss`）、**malloc 调用次数/峰值堆**、栈高水位 |
 | S11 | **上位机 Python 调用** | 测试脚本/产线工装 | S1、S4 用各家 Python SDK | calls/s、Python 进程 CPU |
-| S12 | 开发体验（定性） | — | 同功能 | 用户代码行数、生成步骤、需要的外部进程（agent/router） |
+| S12 | 接入代码量与开发体验 | 选型 | 同功能 | 自动统计手写接入 SLOC（代码、IDL、配置与构建）；定性记录生成步骤与所需外部进程（agent/router） |
 
 > [!IMPORTANT]
 > S6、S8、S10 是最能体现 Wirelink 设计（单线程 step、显式背压、零堆、CRC 分帧）差异化的场景；S1/S3 是大家都会看的"门面数据"。

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""wirelink-bench orchestrator: fetch / build / run / report.
+"""wirelink-bench orchestrator: fetch / build / run / report / codeloc.
 
 Every implementation ships two executables, <impl>_server (device role:
 RPC server or telemetry publisher) and <impl>_client (host role: RPC load
@@ -27,9 +27,13 @@ import sys
 import tomllib
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from wlb_code_metrics import add_codeloc_parser, collect_code_metrics, format_code_metrics_md
+
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BUILD = ROOT / "build" / "host"
 IMPLS = ["raw_udp", "nanopb", "wirelink", "libcsp", "zenoh_pico", "erpc", "zmq"]  # raw_udp first: floor
+BENCH_IMPLS = IMPLS
 FLOOR = "raw_udp"
 IMPL_META = {
     "raw_udp": ("UDP", "无协议 / +8 B信封 / 物理下限"),
@@ -422,6 +426,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     manifest.update(run_id=run_id, impls=impls, repeat=args.repeat, quick=args.quick,
                     selected=selected)
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+    code_metrics = collect_code_metrics("x86", BENCH_IMPLS)
+    (out / "code_metrics.json").write_text(json.dumps(code_metrics, indent=2, ensure_ascii=False) + "\n")
     port, failures = args.base_port, 0
     qos = hold_cpu_latency(args.max_cstate_latency_us)
     with (out / "raw.jsonl").open("w") as raw:
@@ -447,7 +453,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                         print(f"{'ok ' if ok else 'ERR'} {label} {headline(record)}", flush=True)
     if qos is not None:
         os.close(qos)
-    write_summary(out)
+    write_summary(out, code_metrics)
     print(f"\nresults: {out}\nsummary: {out / 'summary.md'}")
     return 1 if failures else 0
 
@@ -490,7 +496,7 @@ def server_cpu_per_op(rec: dict) -> float:
     return (s["cpu_user_s"] + s["cpu_sys_s"]) * 1e6 / ops if ops else float("nan")
 
 
-def write_summary(out: Path) -> None:
+def write_summary(out: Path, code_metrics: dict | None = None) -> None:
     manifest = json.loads((out / "manifest.json").read_text())
     records = [json.loads(l) for l in (out / "raw.jsonl").read_text().splitlines() if l.strip()]
     specs = tomllib.loads((ROOT / manifest["scenarios"]["file"]).read_text())
@@ -524,6 +530,8 @@ def write_summary(out: Path) -> None:
         tr, note = IMPL_META.get(impl, ("—", "—"))
         lines.append(f"| `{impl}` | {tr} | {note} |")
     lines.append("")
+    if code_metrics is not None:
+        lines += ["## S12 接入代码量（SLOC）", "", format_code_metrics_md(code_metrics), ""]
     groups: dict[tuple, dict[str, list[dict]]] = {}
     for rec in records:
         c = rec["case"]
@@ -585,8 +593,12 @@ def write_summary(out: Path) -> None:
 
 
 def cmd_report(args: argparse.Namespace) -> int:
-    write_summary(Path(args.dir))
-    print(Path(args.dir) / "summary.md")
+    run_dir = Path(args.dir)
+    path = run_dir / "code_metrics.json"
+    code_metrics = (json.loads(path.read_text()) if path.exists() else
+                    collect_code_metrics("x86", BENCH_IMPLS))
+    write_summary(run_dir, code_metrics)
+    print(run_dir / "summary.md")
     return 0
 
 
@@ -606,6 +618,7 @@ def cmd_cpus(_args: argparse.Namespace) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
+    add_codeloc_parser(sub, "x86")
     f = sub.add_parser("fetch", help="clone host deps (deps/*) at manifest revisions, build WLC")
     f.add_argument("--only", help="comma-separated project names to fetch (e.g. libcsp,zenoh-pico,erpc)")
     f.set_defaults(fn=cmd_fetch)

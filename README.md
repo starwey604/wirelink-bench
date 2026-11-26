@@ -15,12 +15,22 @@ Wirelink 与同类通信库在常见应用场景下的**横向**性能对比。�
 
 以后要加同一管道模式，只需给某个库换一个传输初始化，测量代码不变。
 
+S12 **接入代码量（SLOC）**可直接从源码统计，无需构建或连接板卡：
+
+```sh
+python3 tools/wlb.py codeloc                          # x86
+python3 tools/wlb_esp32.py codeloc                    # 双板 UART
+python3 tools/wlb_usb.py codeloc --board mcxn947      # USB；默认 esp32s3
+```
+
+三条命令都支持 `--impls`（逗号分隔）和 `--out PATH`（逐文件 JSON）。每次 `run` 自动把全套实现的 S12 表写入报告，并保存 `code_metrics.json`；`report` 优先使用该快照，旧结果没有快照时按当前源码计算。
+
 ## 当前状态
 
 | 组 | 传输 | 已实现 | 场景 |
 | --- | --- | --- | --- |
-| x86 Linux 本机 | 各库惯用 loopback | `raw_udp`（UDP 下限）、`nanopb`（UDP + 8 B 信封）、`wirelink`（UDP + 生成节点）、`libcsp`（UDP + CSP CRC32）、`zenoh_pico`（TCP peer）、`erpc`（TCP + CRC16）、`zmq`（TCP + nanopb） | S1–S4 |
-| ESP32-S3 双板 | UART1（921600 / 3M baud） | `empty`（基线）、`raw_uart`（UART IRQ 下限）、`nanopb_cobs`、`libcsp`、`erpc`、`wirelink_irq`、`wirelink_dma` | S1–S4、S6、S8、S10（Zephyr `main` + PR #127119/#127125） |
+| x86 Linux 本机 | 各库惯用 loopback | `raw_udp`（UDP 下限）、`nanopb`（UDP + 8 B 信封）、`wirelink`（UDP + 生成节点）、`libcsp`（UDP + CSP CRC32）、`zenoh_pico`（TCP peer）、`erpc`（TCP + CRC16）、`zmq`（TCP + nanopb） | S1–S4、S12 |
+| ESP32-S3 双板 | UART1（921600 / 3M baud） | `empty`（基线）、`raw_uart`（UART IRQ 下限）、`nanopb_cobs`、`libcsp`、`erpc`、`wirelink_irq`、`wirelink_dma` | S1–S4、S6、S8、S10、S12（Zephyr `main` + PR #127119/#127125） |
 
 > [!NOTE]
 > `zenoh-pico` 暂仅保留主机端对比：1.10.2 版本的串口链路要求接入端主动响应 `zenohd` 路由器握手（`_Z_FLAG_SERIAL_ACK`），Zephyr `uart_zephyr.c` 未提供服务端应答逻辑且串口接收使用 `uart_poll_in` 忙等，同时其串口 MTU 固定为 1500 B，无法直接做双 MCU 对测。
@@ -110,7 +120,7 @@ schema/                同一语义的各 IDL 版本（bench.wl / bench.proto）
 harness/               公共测量代码（C11 + POSIX）
 impls/<lib>/           每个库的 server.c（设备角色）与 client.c（主机角色）
 scenarios/x86.toml     S1–S4 参数
-tools/wlb.py           fetch / build / run / report
+tools/wlb.py           fetch / build / run / report / codeloc
 results/               运行结果（不入库）
 ```
 
