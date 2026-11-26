@@ -249,8 +249,13 @@ static void raw_extra(wlb_fw_extra_stats_t *out) {
 }
 
 const wlb_fw_impl_t wlb_fw_impl = {
+#if defined(CONFIG_WLB_FW_USB_CDC)
+    .name = "raw_cdc",
+    .transport = "usb_cdc",
+#else
     .name = "raw_uart",
     .transport = "uart_irq",
+#endif
     .open = raw_open,
     .close = raw_close,
     .submit = raw_submit,

@@ -384,8 +384,13 @@ static void np_extra(wlb_fw_extra_stats_t *out) {
 }
 
 const wlb_fw_impl_t wlb_fw_impl = {
+#if defined(CONFIG_WLB_FW_USB_CDC)
+    .name = "nanopb_cdc",
+    .transport = "usb_cdc",
+#else
     .name = "nanopb_cobs",
     .transport = "uart_irq",
+#endif
     .open = np_open,
     .close = np_close,
     .submit = np_submit,

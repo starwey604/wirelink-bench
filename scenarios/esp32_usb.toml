@@ -1,0 +1,59 @@
+# ESP32-S3 USB Full-Speed (12 Mbps) 基准场景（Host Linux <-> MCU Device）。
+# 列表中参数做笛卡尔积展开；--quick 把 count/warmup 缩小 5 倍（分别至少 20/5），只用于冒烟。
+
+bauds = [12000000]
+
+[s1_rpc_latency]
+title = "S1 小 RPC 乒乓（Add，1 个在途）"
+kind = "rpc"
+window = [1]
+count = 500
+warmup = 50
+
+[s2_rpc_concurrency]
+title = "S2 并发 RPC 吞吐（Add，多在途）"
+kind = "rpc"
+window = [4, 8]
+count = 1000
+warmup = 100
+
+[s3_payload_sweep]
+title = "S3 负载大小扫描（Echo，含 64/512 B MPS 边界，1 个在途）"
+kind = "echo"
+size = [16, 56, 64, 256, 512, 1024, 1900]
+window = [1]
+count = 100
+warmup = 10
+
+[s4a_telemetry_32]
+title = "S4 高频遥测上行 32 B（Sample，MCU -> Host）"
+kind = "telemetry"
+size = [32]
+rate = [500, 1000, 0]
+count = 1000
+warmup = 50
+
+[s4b_telemetry_1024]
+title = "S4 高频遥测上行 1024 B（Sample，MCU -> Host）"
+kind = "telemetry"
+size = [1024]
+rate = [200, 0]
+count = 300
+warmup = 30
+
+[s4c_telemetry_1900]
+title = "S4 极限遥测上行 1900 B（Sample，MCU -> Host）"
+kind = "telemetry"
+size = [1900]
+rate = [0]
+count = 300
+warmup = 30
+
+[s6_mixed]
+title = "S6 混流（Add win=1 与 256 B Sample 共线）"
+kind = "mixed"
+size = [256]
+window = [1]
+rate = [0, 500, 1000]
+count = 300
+warmup = 30

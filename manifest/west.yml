@@ -28,6 +28,7 @@ manifest:
       import:
         name-allowlist:
           - hal_espressif
+          - hal_nxp
           - cmsis
           - cmsis_6
           - mbedtls

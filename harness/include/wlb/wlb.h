@@ -12,7 +12,7 @@
 #define WLB_MAX_PAYLOAD 2000U
 #define WLB_MAX_WINDOW 64U
 
-typedef enum { WLB_RPC, WLB_ECHO, WLB_TELEMETRY } wlb_kind_t;
+typedef enum { WLB_RPC, WLB_ECHO, WLB_TELEMETRY, WLB_MIXED } wlb_kind_t;
 
 typedef struct {
   const char *impl;
@@ -26,6 +26,10 @@ typedef struct {
   uint16_t local_port;
   uint16_t peer_port;
   uint32_t timeout_ms; /* per-RPC deadline enforced by the harness */
+  const char *device;  /* optional serial / CDC device path */
+  uint16_t usb_vid;    /* optional USB vendor ID */
+  uint16_t usb_pid;    /* optional USB product ID */
+  bool inter_arrival;  /* use host inter-arrival intervals for subscriber latency */
 } wlb_args_t;
 
 /* Parses: --scenario rpc|echo|telemetry --size N --window N --count N

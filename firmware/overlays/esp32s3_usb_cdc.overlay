@@ -1,0 +1,17 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+/ {
+	aliases {
+		bench-uart = &cdc_acm_uart0;
+	};
+};
+
+&usb_otg {
+	status = "okay";
+
+	cdc_acm_uart0: cdc_acm_uart0 {
+		compatible = "zephyr,cdc-acm-uart";
+		rx-fifo-size = <4096>;
+		tx-fifo-size = <4096>;
+	};
+};

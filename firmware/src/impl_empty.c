@@ -26,8 +26,13 @@ static int empty_poll(int timeout_ms) {
 static void empty_extra(wlb_fw_extra_stats_t *out) { *out = (wlb_fw_extra_stats_t){0}; }
 
 const wlb_fw_impl_t wlb_fw_impl = {
+#if defined(CONFIG_WLB_FW_IMPL_EMPTY_USB)
+    .name = "empty_usb",
+    .transport = "usb_bulk",
+#else
     .name = "empty",
     .transport = "none",
+#endif
     .open = empty_open,
     .close = empty_close,
     .submit = empty_submit,

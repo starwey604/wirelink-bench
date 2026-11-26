@@ -1,6 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
-mainmenu "wirelink-bench ESP32 UART firmware"
+mainmenu "wirelink-bench ESP32 firmware"
+
+config WLB_FW_TRANSPORT_USB
+	bool
+
+config WLB_FW_USB_BULK
+	bool
+
+config WLB_FW_USB_CDC
+	bool
 
 choice WLB_FW_IMPL
 	prompt "Benchmark implementation"
@@ -8,6 +17,11 @@ choice WLB_FW_IMPL
 
 config WLB_FW_IMPL_EMPTY
 	bool "Empty baseline (S10 footprint reference)"
+
+config WLB_FW_IMPL_EMPTY_USB
+	bool "Empty USB Device baseline (S10 USB footprint reference)"
+	select WLB_FW_TRANSPORT_USB
+	select WLB_FW_USB_BULK
 
 config WLB_FW_IMPL_RAW_UART
 	bool "Raw UART IRQ floor (no COBS/CRC/schema)"
@@ -26,6 +40,41 @@ config WLB_FW_IMPL_WIRELINK_IRQ
 
 config WLB_FW_IMPL_WIRELINK_DMA
 	bool "Wirelink (cobs_crc16 + wl_zephyr_uart_dma)"
+
+config WLB_FW_IMPL_RAW_USB_BULK
+	bool "Raw USB Vendor Bulk floor (8 B envelope)"
+	select WLB_FW_TRANSPORT_USB
+	select WLB_FW_USB_BULK
+
+config WLB_FW_IMPL_WIRELINK_USB_BULK
+	bool "Wirelink (native/NONE + wl_zephyr_usb_bulk)"
+	select WLB_FW_TRANSPORT_USB
+	select WLB_FW_USB_BULK
+
+config WLB_FW_IMPL_NANOPB_USB_BULK
+	bool "nanopb over USB Vendor Bulk (8 B envelope)"
+	select WLB_FW_TRANSPORT_USB
+	select WLB_FW_USB_BULK
+
+config WLB_FW_IMPL_RAW_CDC
+	bool "Raw USB CDC-ACM floor (4 B header + 8 B envelope)"
+	select WLB_FW_TRANSPORT_USB
+	select WLB_FW_USB_CDC
+
+config WLB_FW_IMPL_NANOPB_CDC
+	bool "nanopb + COBS/CRC16 over USB CDC-ACM"
+	select WLB_FW_TRANSPORT_USB
+	select WLB_FW_USB_CDC
+
+config WLB_FW_IMPL_LIBCSP_CDC
+	bool "libcsp v2.1 (KISS + CRC32 over USB CDC-ACM)"
+	select WLB_FW_TRANSPORT_USB
+	select WLB_FW_USB_CDC
+
+config WLB_FW_IMPL_ERPC_CDC
+	bool "eRPC 1.14 (FramedTransport CRC16 over USB CDC-ACM)"
+	select WLB_FW_TRANSPORT_USB
+	select WLB_FW_USB_CDC
 
 endchoice
 
@@ -57,4 +106,5 @@ config WLB_FW_DMA_TIMEOUT_US
 	int "UART DMA RX idle timeout (us)"
 	default 200
 
+source "samples/subsys/usb/common/Kconfig.sample_usbd"
 source "Kconfig.zephyr"

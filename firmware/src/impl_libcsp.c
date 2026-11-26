@@ -499,8 +499,13 @@ static void csp_extra(wlb_fw_extra_stats_t *out) {
 }
 
 const wlb_fw_impl_t wlb_fw_impl = {
+#if defined(CONFIG_WLB_FW_USB_CDC)
+    .name = "libcsp_cdc",
+    .transport = "usb_cdc",
+#else
     .name = "libcsp",
     .transport = "uart_irq",
+#endif
     .open = csp_open,
     .close = csp_close_fw,
     .submit = csp_submit,

@@ -80,25 +80,33 @@ static const char *kind_name(wlb_kind_t kind) {
   switch (kind) {
     case WLB_RPC: return "rpc";
     case WLB_ECHO: return "echo";
+    case WLB_MIXED: return "mixed";
     default: return "telemetry";
   }
 }
 
-static bool parse_u32(const char *text, uint32_t *out) {
+static bool parse_u32_base(const char *text, uint32_t *out, int base) {
   char *end;
   errno = 0;
-  unsigned long value = strtoul(text, &end, 10);
+  unsigned long value = strtoul(text, &end, base);
   if (errno || end == text || *end || value > UINT32_MAX) return false;
   *out = (uint32_t)value;
   return true;
 }
 
+static bool parse_u32(const char *text, uint32_t *out) { return parse_u32_base(text, out, 10); }
+
 bool wlb_parse_args(int argc, char **argv, const char *impl, wlb_args_t *out) {
   *out = (wlb_args_t){.impl = impl, .kind = WLB_RPC, .size = 16, .window = 1, .count = 10000,
                       .warmup = 1000, .rate_hz = 0, .host = "127.0.0.1", .local_port = 47001,
-                      .peer_port = 47002, .timeout_ms = 2000};
+                      .peer_port = 47002, .timeout_ms = 2000, .device = NULL, .usb_vid = 0x2fe3U,
+                      .usb_pid = 0x574cU, .inter_arrival = false};
   for (int i = 1; i < argc; ++i) {
     const char *key = argv[i];
+    if (!strcmp(key, "--inter-arrival")) {
+      out->inter_arrival = true;
+      continue;
+    }
     const char *value = i + 1 < argc ? argv[i + 1] : NULL;
     uint32_t number = 0;
     if (value == NULL) goto usage;
@@ -107,11 +115,26 @@ bool wlb_parse_args(int argc, char **argv, const char *impl, wlb_args_t *out) {
       if (!strcmp(value, "rpc")) out->kind = WLB_RPC;
       else if (!strcmp(value, "echo")) out->kind = WLB_ECHO;
       else if (!strcmp(value, "telemetry")) out->kind = WLB_TELEMETRY;
+      else if (!strcmp(value, "mixed")) out->kind = WLB_MIXED;
       else goto usage;
       continue;
     }
     if (!strcmp(key, "--host")) {
       out->host = value;
+      continue;
+    }
+    if (!strcmp(key, "--device")) {
+      out->device = value;
+      continue;
+    }
+    if (!strcmp(key, "--usb-vid")) {
+      if (!parse_u32_base(value, &number, 0) || number > 0xFFFFU) goto usage;
+      out->usb_vid = (uint16_t)number;
+      continue;
+    }
+    if (!strcmp(key, "--usb-pid")) {
+      if (!parse_u32_base(value, &number, 0) || number > 0xFFFFU) goto usage;
+      out->usb_pid = (uint16_t)number;
       continue;
     }
     if (!parse_u32(value, &number)) goto usage;
@@ -131,9 +154,9 @@ bool wlb_parse_args(int argc, char **argv, const char *impl, wlb_args_t *out) {
   return true;
 usage:
   fprintf(stderr,
-          "usage: %s [--scenario rpc|echo|telemetry] [--size N<=%u] [--window 1..%u] "
+          "usage: %s [--scenario rpc|echo|telemetry|mixed] [--size N<=%u] [--window 1..%u] "
           "[--count N] [--warmup N] [--rate HZ] [--host IPV4] [--local PORT] [--peer PORT] "
-          "[--timeout-ms N]\n",
+          "[--timeout-ms N] [--device PATH] [--usb-vid HEX] [--usb-pid HEX] [--inter-arrival]\n",
           argv[0], WLB_MAX_PAYLOAD, WLB_MAX_WINDOW);
   return false;
 }
@@ -214,6 +237,7 @@ static struct {
   const wlb_args_t *args;
   slot_t slots[WLB_MAX_WINDOW];
   uint32_t inflight, max_inflight;
+  uint32_t samples, corrupt, next_sample;
   uint64_t done, failed, timeouts, would_block, measure_begin_ns, last_ns;
   cpu_t cpu_begin;
   recorder_t rec;
@@ -280,8 +304,8 @@ int wlb_run_client(const wlb_args_t *args, const wlb_client_ops_t *ops, void *ct
       uint32_t slot = 0;
       while (C.slots[slot].busy) ++slot;
       const uint32_t seq = (uint32_t)issued;
-      wlb_call_t call = {.kind = args->kind, .slot = slot, .seq = seq};
-      if (args->kind == WLB_RPC) {
+      wlb_call_t call = {.kind = args->kind == WLB_MIXED ? WLB_RPC : args->kind, .slot = slot, .seq = seq};
+      if (call.kind == WLB_RPC) {
         wlb_add_operands(seq, &call.a, &call.b);
       } else {
         wlb_fill(payload, args->size, seq);
@@ -319,13 +343,30 @@ int wlb_run_client(const wlb_args_t *args, const wlb_client_ops_t *ops, void *ct
     const uint64_t now = wlb_now_ns();
     for (uint32_t i = 0; i < args->window; ++i)
       if (C.slots[i].busy && now - C.slots[i].t0 > timeout_ns) slot_finish(i, false, true);
+    if (C.timeouts + C.failed >= 3ULL) {
+      status = 1;
+      goto out;
+    }
   }
 out:;
   const cpu_t cpu_end = cpu_now();
   const uint64_t measured = C.done > args->warmup ? C.done - args->warmup : 0;
-  const double elapsed = (double)(C.last_ns - C.measure_begin_ns) / 1e9;
+  const double elapsed =
+      (C.last_ns > C.measure_begin_ns) ? (double)(C.last_ns - C.measure_begin_ns) / 1e9 : 0.0;
   if (C.done < total) status = 1;
+  if (args->kind == WLB_MIXED) {
+    const uint64_t drain_end = wlb_now_ns() + 100000000ULL;
+    while (g_running && wlb_now_ns() < drain_end) {
+      if (ops->poll(ctx, 1) < 0) {
+        status = 1;
+        break;
+      }
+    }
+    if (C.corrupt) status = 1;
+  }
   print_head("client", args);
+  if (args->kind == WLB_MIXED)
+    printf(",\"samples_received\":%" PRIu32 ",\"corrupt\":%" PRIu32, C.samples, C.corrupt);
   printf(",\"completed\":%" PRIu64 ",\"failed\":%" PRIu64 ",\"timeouts\":%" PRIu64
          ",\"would_block\":%" PRIu64 ",\"max_inflight\":%" PRIu32
          ",\"elapsed_s\":%.6f,\"ops_per_s\":%.1f",
@@ -407,7 +448,7 @@ done:;
 static struct {
   const wlb_args_t *args;
   uint8_t *seen;
-  uint64_t total, received, dup, ooo, corrupt, first_ns, last_ns;
+  uint64_t total, received, dup, ooo, corrupt, first_ns, last_ns, prev_ns;
   uint32_t max_seq;
   bool any;
   recorder_t rec;
@@ -416,6 +457,15 @@ static struct {
 void wlb_on_sample(uint32_t seq, uint64_t t_ns, const uint8_t *data, size_t length) {
   const uint64_t now = wlb_now_ns();
   ++g_events;
+  if (C.args && C.args->kind == WLB_MIXED) {
+    if (seq < C.next_sample || length != C.args->size || !wlb_check(data, length, seq)) {
+      ++C.corrupt;
+    } else {
+      C.next_sample = seq + 1U;
+      ++C.samples;
+    }
+    return;
+  }
   if (!S.args || seq >= S.total) {
     ++S.corrupt;
     return;
@@ -429,10 +479,15 @@ void wlb_on_sample(uint32_t seq, uint64_t t_ns, const uint8_t *data, size_t leng
   ++S.received;
   if (S.any && seq < S.max_seq) ++S.ooo;
   if (!S.any || seq > S.max_seq) S.max_seq = seq;
-  if (!S.any) S.first_ns = now;
+  if (!S.any) {
+    S.first_ns = now;
+  } else if (seq >= S.args->warmup && S.args->inter_arrival) {
+    rec_add(&S.rec, now - S.prev_ns);
+  }
+  if (!S.args->inter_arrival && seq >= S.args->warmup) rec_add(&S.rec, now - t_ns);
+  S.prev_ns = now;
   S.any = true;
   S.last_ns = now;
-  if (seq >= S.args->warmup) rec_add(&S.rec, now - t_ns);
 }
 
 int wlb_run_subscriber(const wlb_args_t *args, wlb_poll_fn poll_fn, void *ctx) {
@@ -457,11 +512,13 @@ int wlb_run_subscriber(const wlb_args_t *args, wlb_poll_fn poll_fn, void *ctx) {
   }
   const cpu_t cpu_end = cpu_now();
   const double span = (double)(S.last_ns - S.first_ns) / 1e9;
+  const uint64_t rate_n =
+      args->inter_arrival ? (S.received > 1 ? S.received - 1 : S.received) : S.received;
   print_head("subscriber", args);
-  printf(",\"expected\":%" PRIu64 ",\"received\":%" PRIu64 ",\"lost\":%" PRIu64
+  printf(",\"lat_kind\":\"%s\",\"expected\":%" PRIu64 ",\"received\":%" PRIu64 ",\"lost\":%" PRIu64
          ",\"dup\":%" PRIu64 ",\"ooo\":%" PRIu64 ",\"corrupt\":%" PRIu64 ",\"recv_rate\":%.1f",
-         S.total, S.received, S.total - S.received, S.dup, S.ooo, S.corrupt,
-         span > 0 ? (double)S.received / span : 0.0);
+         args->inter_arrival ? "inter_arrival" : "one_way", S.total, S.received,
+         S.total - S.received, S.dup, S.ooo, S.corrupt, span > 0 ? (double)rate_n / span : 0.0);
   print_latency(&S.rec);
   print_cpu(begin, cpu_end, S.received);
   printf(",\"ok\":%s}\n", status == 0 && !S.corrupt ? "true" : "false");

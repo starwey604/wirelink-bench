@@ -451,8 +451,13 @@ void erpc_fw_extra(wlb_fw_extra_stats_t *out) {
 }  // namespace
 
 extern "C" const wlb_fw_impl_t wlb_fw_impl = {
+#if defined(CONFIG_WLB_FW_USB_CDC)
+    .name = "erpc_cdc",
+    .transport = "usb_cdc",
+#else
     .name = "erpc",
     .transport = "uart_irq",
+#endif
     .open = erpc_fw_open,
     .close = erpc_fw_close,
     .submit = erpc_fw_submit,

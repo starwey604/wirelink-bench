@@ -11,7 +11,23 @@
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/printk.h>
 
-#if !defined(CONFIG_WLB_FW_IMPL_EMPTY)
+#if defined(CONFIG_WLB_FW_TRANSPORT_USB)
+#include <sample_usbd.h>
+#include <zephyr/usb/usbd.h>
+
+__attribute__((weak)) void wlb_fw_usb_pre_init(void) {}
+
+static void usb_msg_cb(struct usbd_context *context, const struct usbd_msg *message) {
+  if (usbd_can_detect_vbus(context) && message->type == USBD_MSG_VBUS_READY) {
+    (void)usbd_enable(context);
+  }
+  if (usbd_can_detect_vbus(context) && message->type == USBD_MSG_VBUS_REMOVED) {
+    (void)usbd_disable(context);
+  }
+}
+#endif
+
+#if !defined(CONFIG_WLB_FW_IMPL_EMPTY) && !defined(CONFIG_WLB_FW_IMPL_EMPTY_USB)
 
 #if DT_HAS_ALIAS(bench_uart)
 static const struct device *const g_bench_uart = DEVICE_DT_GET(DT_ALIAS(bench_uart));
@@ -675,12 +691,15 @@ static void console_thread_fn(void *a, void *b, void *c) {
   }
 }
 
+#if !defined(CONFIG_WLB_FW_USB_BULK)
 static void drain_uart_rx(const struct device *uart) {
   unsigned char ch;
   while (uart_poll_in(uart, &ch) == 0) {
   }
 }
+#endif
 
+#if !defined(CONFIG_WLB_FW_TRANSPORT_USB)
 static void clear_uart_pending(const struct device *uart) {
   drain_uart_rx(uart);
   uart_irq_err_enable(uart);
@@ -689,8 +708,9 @@ static void clear_uart_pending(const struct device *uart) {
   (void)uart_err_check(uart);
   drain_uart_rx(uart);
 }
+#endif
 
-#endif /* !CONFIG_WLB_FW_IMPL_EMPTY */
+#endif /* !CONFIG_WLB_FW_IMPL_EMPTY && !CONFIG_WLB_FW_IMPL_EMPTY_USB */
 
 #if defined(CONFIG_WLB_FW_ROLE_SERVER)
 #define WLB_ROLE_STR "server"
@@ -699,18 +719,32 @@ static void clear_uart_pending(const struct device *uart) {
 #endif
 
 int main(void) {
+#if defined(CONFIG_WLB_FW_TRANSPORT_USB)
+  wlb_fw_usb_pre_init();
+  struct usbd_context *wlb_usbd = sample_usbd_init_device(usb_msg_cb);
+  int usb_err = 0;
+  if (wlb_usbd != NULL && !usbd_can_detect_vbus(wlb_usbd)) {
+    usb_err = usbd_enable(wlb_usbd);
+  }
+  if (wlb_usbd == NULL || (usb_err != 0 && usb_err != -EALREADY)) {
+    printk("WLB_FATAL usb_init\n");
+    return 1;
+  }
+#endif
   k_msleep(200);
-#if defined(CONFIG_WLB_FW_IMPL_EMPTY)
+#if defined(CONFIG_WLB_FW_IMPL_EMPTY) || defined(CONFIG_WLB_FW_IMPL_EMPTY_USB)
   printk("WLB_READY role=%s impl=%s transport=%s\n", WLB_ROLE_STR, wlb_fw_impl.name,
          wlb_fw_impl.transport);
   for (;;) {
     k_sleep(K_SECONDS(1));
   }
 #else
+#if !defined(CONFIG_WLB_FW_USB_BULK)
   if (g_bench_uart == NULL || !device_is_ready(g_bench_uart)) {
     printk("WLB_FATAL bench_uart_unavailable\n");
     return 1;
   }
+#endif
   console_getline_init();
   k_thread_create(&g_console_thread, g_console_stack, K_THREAD_STACK_SIZEOF(g_console_stack),
                   console_thread_fn, NULL, NULL, NULL, K_PRIO_PREEMPT(1), 0, K_NO_WAIT);
@@ -721,6 +755,18 @@ int main(void) {
     wlb_fw_cmd_t qcmd;
     if (k_msgq_get(&g_cmd_q, &qcmd, K_FOREVER) != 0) continue;
     atomic_set(&g_stop_requested, 0);
+#if defined(CONFIG_WLB_FW_TRANSPORT_USB)
+    if (qcmd.is_baud) {
+      g_current_baud = qcmd.baud;
+      printk("WLB_BAUD_OK %" PRIu32 "\n", qcmd.baud);
+      continue;
+    }
+    const wlb_fw_case_t cmd = qcmd.run;
+    g_case_timeout_ms = cmd.timeout_ms;
+#if !defined(CONFIG_WLB_FW_USB_BULK)
+    drain_uart_rx(g_bench_uart);
+#endif
+#else
     if (qcmd.is_baud || g_current_baud != qcmd.baud) {
       const struct uart_config ucfg = {
           .baudrate = qcmd.baud,
@@ -745,6 +791,7 @@ int main(void) {
     const wlb_fw_case_t cmd = qcmd.run;
     g_case_timeout_ms = cmd.timeout_ms;
     clear_uart_pending(g_bench_uart);
+#endif
     wlb_fault_reset(&cmd);
     wlb_kind_t transport_kind = wlb_fault_kind(cmd.kind) ? WLB_TELEMETRY : cmd.kind;
     if (wlb_fw_impl.open(g_bench_uart, cmd.baud, transport_kind) != 0) {
