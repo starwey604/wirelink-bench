@@ -22,7 +22,7 @@ else()
   project(wirelink_bench_fw LANGUAGES C)
 endif()
 
-if(CONFIG_WLB_FW_TRANSPORT_USB)
+if(CONFIG_WLB_FW_TRANSPORT_USB AND NOT CONFIG_WLB_FW_IMPL_WIRELINK_USB_BULK)
   include(${ZEPHYR_BASE}/samples/subsys/usb/common/common.cmake)
 endif()
 
@@ -128,7 +128,7 @@ elseif(CONFIG_WLB_FW_IMPL_WIRELINK_USB_BULK)
   include("${WLB_WIRELINK_DIR}/cmake/WirelinkWlc.cmake")
   wirelink_wlc_generate(TARGET wlb_fw_protocol
     SCHEMA "${_bench_root}/schema/bench.wl"
-    NODE server)
+    NODE server RX_UNIT_ALIGN 512)
   target_link_libraries(app PRIVATE wlb_fw_protocol)
   target_sources(app PRIVATE src/impl_wirelink_usb_bulk.c)
 elseif(CONFIG_WLB_FW_IMPL_WIRELINK_IRQ OR CONFIG_WLB_FW_IMPL_WIRELINK_DMA)
@@ -139,8 +139,8 @@ elseif(CONFIG_WLB_FW_IMPL_WIRELINK_IRQ OR CONFIG_WLB_FW_IMPL_WIRELINK_DMA)
     set(_wlb_node client)
   endif()
   wirelink_wlc_generate(TARGET wlb_fw_protocol
-    SCHEMA "${_bench_root}/schema/bench_uart.wl"
-    NODE ${_wlb_node})
+    SCHEMA "${_bench_root}/schema/bench.wl"
+    NODE ${_wlb_node} FRAMING cobs_crc16)
   target_link_libraries(app PRIVATE wlb_fw_protocol)
   target_sources(app PRIVATE src/impl_wirelink.c)
 endif()

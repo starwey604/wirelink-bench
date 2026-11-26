@@ -11,7 +11,6 @@ extern "C" {
 
 static client_node_t g_node;
 static uint32_t g_call_timeout_ms;
-alignas(512) static uint8_t g_usb_rx[WL_PACKET_RX_SLOTS][2560];
 
 extern "C" void client_on_sample(client_node_t *self, const sample_t *message) {
   (void)self;
@@ -70,7 +69,6 @@ int main(int argc, char **argv) {
   wirelink::astrial::PacketUsbConfig cfg;
   cfg.usb.device.vendor_id = args.usb_vid;
   cfg.usb.device.product_id = args.usb_pid;
-  cfg.rx = {&g_usb_rx[0][0], sizeof(g_usb_rx), sizeof(g_usb_rx[0])};
   wirelink::astrial::PacketUsbAdapter usb(cfg);
 
   const uint32_t instance = static_cast<uint32_t>(wlb_now_ns() | 1ULL);

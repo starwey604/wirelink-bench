@@ -1,16 +1,16 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include "bench_uart.h"
+#include "bench.h"
 #include "fault.h"
+#include "wirelink/zephyr/node.h"
 
 #include <string.h>
-#include <zephyr/kernel.h>
 
 #if defined(CONFIG_WLB_FW_IMPL_WIRELINK_DMA)
 #include "wirelink/zephyr/uart_dma.h"
 #define WL_IMPL_NAME "wirelink_dma"
 #define WL_TRANSPORT_NAME "uart_dma"
 static wl_zephyr_uart_dma_t g_adapter;
-static uint8_t __aligned(4) g_dma_rx[2][CONFIG_WLB_FW_DMA_CHUNK_SIZE];
+static uint8_t __aligned(WL_NODE_BUFFER_ALIGN) g_dma_rx[2][CONFIG_WLB_FW_DMA_CHUNK_SIZE];
 #else
 #include "wirelink/zephyr/uart_irq.h"
 #define WL_IMPL_NAME "wirelink_irq"
@@ -19,7 +19,6 @@ static wl_zephyr_uart_irq_t g_adapter;
 #endif
 
 static uint8_t g_rx_fifo[CONFIG_WLB_FW_RX_FIFO_SIZE];
-static uint32_t g_instance_seq;
 static uint32_t g_corrupt_frames;
 static bool g_step_io_error;
 static uint32_t g_tx_busy;
@@ -134,8 +133,6 @@ static int wl_open(const struct device *uart, uint32_t baud, wlb_kind_t kind) {
   g_corrupt_frames = 0U;
   g_step_io_error = false;
   g_tx_busy = 0U;
-  ++g_instance_seq;
-  if (g_instance_seq == 0U) ++g_instance_seq;
 
 #if defined(CONFIG_WLB_FW_IMPL_WIRELINK_DMA)
   const wl_zephyr_uart_dma_config_t cfg = {
@@ -143,68 +140,41 @@ static int wl_open(const struct device *uart, uint32_t baud, wlb_kind_t kind) {
       .fifo_storage = {g_rx_fifo, sizeof(g_rx_fifo)},
       .rx_buffers = {{g_dma_rx[0], sizeof(g_dma_rx[0])}, {g_dma_rx[1], sizeof(g_dma_rx[1])}},
       .timeout_us = CONFIG_WLB_FW_DMA_TIMEOUT_US,
-      .tx_timeout_us = SYS_FOREVER_US,
-      .wait_for_tx_idle = false,
   };
   wl_transport_t *transport = wl_zephyr_uart_dma_transport(&g_adapter, &cfg);
 #else
   const wl_zephyr_uart_irq_config_t cfg = {
       .uart = uart,
       .fifo_storage = {g_rx_fifo, sizeof(g_rx_fifo)},
-      .drain_check_ms = 1U,
-      .tx_pipeline = true,
-#ifdef WL_ZEPHYR_UART_IRQ_HAS_BATCH_RX_FRAMES
-      .batch_rx_frames = true,
-#endif
   };
   wl_transport_t *transport = wl_zephyr_uart_irq_transport(&g_adapter, &cfg);
 #endif
   if (transport == NULL) return -1;
 
 #if defined(CONFIG_WLB_FW_ROLE_SERVER)
-  const wl_err_t err = server_bind_instance(&g_node, g_instance_seq, transport);
+  const wl_err_t err = server_bind(&g_node, transport);
   if (err == WL_OK && wlb_fault_active()) {
     physical_submit = g_node.node.stream->config.physical_submit;
     g_node.node.stream->config.physical_submit = fault_submit;
   }
 #else
-  const wl_err_t err = client_bind_instance(&g_node, g_instance_seq, transport);
+  const wl_err_t err = client_bind(&g_node, transport);
 #endif
   return err == WL_OK ? 0 : -1;
 }
 
 static void wl_close(void) {
-  for (int i = 0; i < 500; ++i) {
-    const wl_err_t err = wl_node_close(&g_node.node, k_uptime_get_32());
-    if (err == WL_OK && wl_node_quiescent(&g_node.node)) break;
-    k_msleep(1);
-  }
-}
-
-static int step_once(void) {
-  wl_err_t err = wl_node_step(&g_node.node, k_uptime_get_32());
-  if (err == WL_ERR_WOULD_BLOCK || err == WL_ERR_CORRUPT_PAYLOAD ||
-      err == WL_ERR_BAD_FRAME || err == WL_ERR_COBS_DECODE || err == WL_ERR_CRC ||
-      err == WL_ERR_FRAME_TOO_LONG || err == WL_ERR_IO) {
-    if (err == WL_ERR_IO) {
-      g_step_io_error = true;
-      return -1;
-    }
-    if (err != WL_ERR_WOULD_BLOCK) ++g_corrupt_frames;
-    err = WL_OK;
-  }
-  return err == WL_OK ? 0 : -1;
+  (void)wl_zephyr_node_close(&g_node.node, 500U);
 }
 
 static int wl_poll(int timeout_ms) {
-  const uint64_t before = wlb_events();
-  if (step_once() < 0) return -1;
-  if (wlb_events() == before && timeout_ms > 0) {
-    const wl_err_t err = wl_node_wait(&g_node.node, k_uptime_get_32(), (uint32_t)timeout_ms);
-    if (err != WL_OK && err != WL_ERR_WOULD_BLOCK) return -1;
-    if (step_once() < 0) return -1;
+  const wl_err_t err = wl_zephyr_node_poll(&g_node.node, timeout_ms > 0 ? (uint32_t)timeout_ms : 0U);
+  if (wl_err_is_recoverable_frame(err)) {
+    if (err != WL_ERR_WOULD_BLOCK) ++g_corrupt_frames;
+    return 0;
   }
-  return 0;
+  if (err == WL_ERR_IO) g_step_io_error = true;
+  return err == WL_OK ? 0 : -1;
 }
 
 static void wl_extra(wlb_fw_extra_stats_t *out) {
