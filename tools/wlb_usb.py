@@ -277,6 +277,8 @@ def cmd_build(args: argparse.Namespace) -> int:
             dtc_files = [prof["empty_dtc"]] if prof["empty_dtc"] else []
         elif impl in BULK_IMPLS:
             dtc_files = [prof["bulk_dtc"]]
+            if impl == "wirelink_usb_bulk":
+                dtc_files.append("overlays/wirelink_usb_bulk.overlay")
         else:
             dtc_files = [prof["cdc_dtc"]]
 

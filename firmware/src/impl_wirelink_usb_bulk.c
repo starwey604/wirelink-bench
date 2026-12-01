@@ -1,21 +1,19 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "bench.h"
 #include "fault.h"
-#include "wirelink/zephyr/node.h"
-#include "wirelink/zephyr/usb_bulk.h"
+#include <wirelink/zephyr.h>
 
 #include <string.h>
 
 static server_node_t g_node;
-static wl_zephyr_usb_bulk_t g_adapter;
+WL_ZEPHYR_TRANSPORT_DT_DEFINE(g_transport, DT_NODELABEL(wirelink_usb));
 
 static uint32_t g_corrupt_frames;
 static bool g_step_io_error;
 static uint32_t g_tx_busy;
 
-wl_err_t wlb_fw_usb_pre_init(void) {
-  const wl_zephyr_usb_bulk_config_t cfg = {0};
-  return server_bind(&g_node, wl_zephyr_usb_bulk_transport(&g_adapter, &cfg));
+int wlb_fw_usb_pre_init(void) {
+  return server_bind(&g_node, wl_zephyr_transport_dt(g_transport));
 }
 
 static int map_submit_result(wl_err_t error) {
@@ -47,20 +45,16 @@ static int wl_usb_open(const struct device *uart, uint32_t baud, wlb_kind_t kind
   (void)uart;
   (void)baud;
   (void)kind;
-  if (wl_zephyr_usb_bulk_rx_fault(&g_adapter) != WL_ZEPHYR_USB_RX_FAULT_NONE) {
-    const wl_err_t err = wl_zephyr_usb_bulk_recover(&g_adapter);
-    if (err != WL_OK && err != WL_ERR_WOULD_BLOCK) return -1;
-    const uint32_t start = wlb_now_ms();
-    for (;;) {
-      (void)wl_zephyr_node_poll(&g_node.node, 10U);
-      wl_zephyr_usb_bulk_stats_t st;
-      wl_zephyr_usb_bulk_get_stats(&g_adapter, &st);
-      if (st.enabled && st.rx_fault == WL_ZEPHYR_USB_RX_FAULT_NONE) break;
-      if (wlb_now_ms() - start >= 2000U) return -1;
-    }
-  }
+  const uint32_t start = wlb_now_ms();
   (void)wl_zephyr_node_poll(&g_node.node, 0U);
-  wl_zephyr_usb_bulk_reset_stats(&g_adapter);
+  for (;;) {
+    wl_zephyr_usb_bulk_stats_t st;
+    wl_zephyr_usb_bulk_get_stats(&g_transport.adapter, &st);
+    if (st.enabled && st.rx_fault == WL_ZEPHYR_USB_RX_FAULT_NONE) break;
+    if (wlb_now_ms() - start >= 2000U) return -1;
+    (void)wl_zephyr_node_poll(&g_node.node, 10U);
+  }
+  wl_zephyr_usb_bulk_reset_stats(&g_transport.adapter);
   g_corrupt_frames = 0U;
   g_step_io_error = false;
   g_tx_busy = 0U;
@@ -94,18 +88,13 @@ static int wl_usb_poll(int timeout_ms) {
     if (err != WL_ERR_WOULD_BLOCK) ++g_corrupt_frames;
     return 0;
   }
-  if (err == WL_ERR_IO) {
-    g_step_io_error = true;
-    if (wl_zephyr_usb_bulk_rx_fault(&g_adapter) != WL_ZEPHYR_USB_RX_FAULT_NONE) {
-      (void)wl_zephyr_usb_bulk_recover(&g_adapter);
-    }
-  }
+  if (err == WL_ERR_IO) g_step_io_error = true;
   return err == WL_OK ? 0 : -1;
 }
 
 static void wl_usb_extra(wlb_fw_extra_stats_t *out) {
   wl_zephyr_usb_bulk_stats_t st = {0};
-  wl_zephyr_usb_bulk_get_stats(&g_adapter, &st);
+  wl_zephyr_usb_bulk_get_stats(&g_transport.adapter, &st);
   *out = (wlb_fw_extra_stats_t){
       .rx_pauses = st.rx_pauses,
       .io_errors = (st.errors ? st.errors : (uint32_t)g_step_io_error) + g_corrupt_frames,

@@ -78,10 +78,10 @@ class CodeMetricsTest(unittest.TestCase):
         path = self.fixture("CMakeLists.txt", """
             add_library(wlb_usb_host STATIC a.c)
             target_include_directories(wlb_usb_host PUBLIC .)
-            if(TARGET Wirelink::astrial_usb)
+            if(TARGET Wirelink::usb)
               wlb_executable(usb_wirelink_bulk_client
                 client.cpp)
-              target_link_libraries(usb_wirelink_bulk_client PRIVATE Wirelink::astrial_usb)
+              wirelink_target_schema(usb_wirelink_bulk_client schema/bench.wl NODE client TRANSPORT usb_bulk)
             endif()
             wlb_executable(usb_raw_bulk_client raw.c)
             target_link_libraries(usb_raw_bulk_client
@@ -156,9 +156,16 @@ class CodeMetricsTest(unittest.TestCase):
                     for col, count in row["counts"].items():
                         self.assertEqual(count, sum(f["sloc"] for f in files if f["category"] == col))
                     self.assertEqual(row["total"], sum(f["sloc"] for f in files))
+                    overlays = {f["path"] for f in files if f["path"].endswith(".overlay")}
                     if suite["suite"] == "usb":
                         kind = "cdc" if row["impl"].endswith("_cdc") else "bulk"
-                        self.assertIn(f"firmware/overlays/mcxn947_usb_{kind}.overlay", [f["path"] for f in files])
+                        expected = {f"firmware/overlays/mcxn947_usb_{kind}.overlay"}
+                        if row["impl"] == "wirelink_usb_bulk":
+                            expected.add("firmware/overlays/wirelink_usb_bulk.overlay")
+                        self.assertEqual(overlays, expected)
+                    elif suite["suite"] == "uart":
+                        expected = {"wirelink_irq": "uart_irq", "wirelink_dma": "uart_dma"}.get(row["impl"])
+                        self.assertEqual(overlays, {f"firmware/overlays/{expected}.overlay"} if expected else set())
 
 
 if __name__ == "__main__":

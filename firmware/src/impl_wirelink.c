@@ -1,24 +1,20 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "bench.h"
 #include "fault.h"
-#include "wirelink/zephyr/node.h"
+#include <wirelink/zephyr.h>
 
 #include <string.h>
 
 #if defined(CONFIG_WLB_FW_IMPL_WIRELINK_DMA)
-#include "wirelink/zephyr/uart_dma.h"
 #define WL_IMPL_NAME "wirelink_dma"
 #define WL_TRANSPORT_NAME "uart_dma"
-static wl_zephyr_uart_dma_t g_adapter;
-static uint8_t __aligned(WL_NODE_BUFFER_ALIGN) g_dma_rx[2][CONFIG_WLB_FW_DMA_CHUNK_SIZE];
 #else
-#include "wirelink/zephyr/uart_irq.h"
 #define WL_IMPL_NAME "wirelink_irq"
 #define WL_TRANSPORT_NAME "uart_irq"
-static wl_zephyr_uart_irq_t g_adapter;
 #endif
 
-static uint8_t g_rx_fifo[CONFIG_WLB_FW_RX_FIFO_SIZE];
+WL_ZEPHYR_TRANSPORT_DT_DEFINE(g_transport, DT_NODELABEL(wirelink_uart));
+
 static uint32_t g_corrupt_frames;
 static bool g_step_io_error;
 static uint32_t g_tx_busy;
@@ -128,27 +124,14 @@ static int wl_publish(uint32_t seq, uint64_t t_ns, const uint8_t *data, size_t l
 #endif
 
 static int wl_open(const struct device *uart, uint32_t baud, wlb_kind_t kind) {
+  (void)uart;
   (void)baud;
   (void)kind;
   g_corrupt_frames = 0U;
   g_step_io_error = false;
   g_tx_busy = 0U;
 
-#if defined(CONFIG_WLB_FW_IMPL_WIRELINK_DMA)
-  const wl_zephyr_uart_dma_config_t cfg = {
-      .uart = uart,
-      .fifo_storage = {g_rx_fifo, sizeof(g_rx_fifo)},
-      .rx_buffers = {{g_dma_rx[0], sizeof(g_dma_rx[0])}, {g_dma_rx[1], sizeof(g_dma_rx[1])}},
-      .timeout_us = CONFIG_WLB_FW_DMA_TIMEOUT_US,
-  };
-  wl_transport_t *transport = wl_zephyr_uart_dma_transport(&g_adapter, &cfg);
-#else
-  const wl_zephyr_uart_irq_config_t cfg = {
-      .uart = uart,
-      .fifo_storage = {g_rx_fifo, sizeof(g_rx_fifo)},
-  };
-  wl_transport_t *transport = wl_zephyr_uart_irq_transport(&g_adapter, &cfg);
-#endif
+  wl_transport_t *transport = wl_zephyr_transport_dt(g_transport);
   if (transport == NULL) return -1;
 
 #if defined(CONFIG_WLB_FW_ROLE_SERVER)
@@ -180,7 +163,7 @@ static int wl_poll(int timeout_ms) {
 static void wl_extra(wlb_fw_extra_stats_t *out) {
 #if defined(CONFIG_WLB_FW_IMPL_WIRELINK_DMA)
   wl_zephyr_uart_dma_stats_t st = {0};
-  wl_zephyr_uart_dma_get_stats(&g_adapter, &st);
+  wl_zephyr_uart_dma_get_stats(&g_transport.adapter, &st);
   *out = (wlb_fw_extra_stats_t){
       .rx_pauses = 0U,
       .io_errors = (st.errors ? st.errors : (uint32_t)g_step_io_error) +
@@ -192,7 +175,7 @@ static void wl_extra(wlb_fw_extra_stats_t *out) {
   };
 #else
   wl_zephyr_uart_irq_stats_t st = {0};
-  wl_zephyr_uart_irq_get_stats(&g_adapter, &st);
+  wl_zephyr_uart_irq_get_stats(&g_transport.adapter, &st);
   *out = (wlb_fw_extra_stats_t){
       .rx_pauses = st.rx_pauses,
       .io_errors = (st.errors ? st.errors : (uint32_t)g_step_io_error) +

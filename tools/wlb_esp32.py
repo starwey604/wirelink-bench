@@ -136,7 +136,9 @@ def cmd_build(args: argparse.Namespace) -> int:
             raise SystemExit(f"invalid target: {impl}_{role}")
         bdir = args.build / f"{impl}_{role}"
         dtc_files = ["boards/esp32s3_devkitc_esp32s3_procpu.overlay"]
-        if impl == "wirelink_dma":
+        if impl == "wirelink_irq":
+            dtc_files.append("overlays/uart_irq.overlay")
+        elif impl == "wirelink_dma":
             dtc_files.append("overlays/uart_dma.overlay")
         cmd = [
             str(WEST_BIN), "build",

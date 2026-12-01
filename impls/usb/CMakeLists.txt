@@ -13,10 +13,10 @@ target_link_libraries(usb_raw_bulk_client PRIVATE wlb_usb_host)
 wlb_executable(usb_nanopb_bulk_client nanopb_bulk_client.c)
 target_link_libraries(usb_nanopb_bulk_client PRIVATE wlb_usb_host wlb_nanopb_proto)
 
-if(TARGET Wirelink::astrial_usb)
+if(TARGET Wirelink::usb)
   wlb_executable(usb_wirelink_bulk_client wirelink_bulk_client.cpp)
   target_include_directories(usb_wirelink_bulk_client PRIVATE "${PROJECT_SOURCE_DIR}/impls/wirelink")
-  target_link_libraries(usb_wirelink_bulk_client PRIVATE wlb_wirelink_client_protocol Wirelink::astrial_usb)
+  wirelink_target_schema(usb_wirelink_bulk_client "${PROJECT_SOURCE_DIR}/schema/bench.wl" NODE client TRANSPORT usb_bulk)
 endif()
 
 wlb_executable(usb_raw_cdc_client raw_cdc_client.c)

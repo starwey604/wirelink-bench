@@ -229,7 +229,7 @@ def host_cmake(path, target):
     commands = list(cmake_statements(source_lines(path)))
 
     def owned(name, constructor):
-        return [s for s in commands if (s.op == constructor or s.op.startswith("target_"))
+        return [s for s in commands if (s.op in (constructor, "wirelink_target_schema") or s.op.startswith("target_"))
                 and s.arg.split()[:1] == [name]]
 
     selected = owned(target, "wlb_executable")
@@ -318,7 +318,11 @@ def firmware_files(suite, impl, board, add):
     add(USB_BUILD if usb else CONF, f"firmware/conf/{impl}.conf", config_sloc)
     if usb:
         add(USB_BUILD, f"firmware/overlays/{board}_usb_{'cdc' if cdc else 'bulk'}.overlay")
+        if impl == "wirelink_usb_bulk":
+            add(USB_BUILD, "firmware/overlays/wirelink_usb_bulk.overlay")
         add(USB_BUILD, "impls/usb/CMakeLists.txt", lambda p: host_cmake(p, "usb_" + client))
+    elif impl == "wirelink_irq":
+        add(CONF, "firmware/overlays/uart_irq.overlay")
     elif impl == "wirelink_dma":
         add(CONF, "firmware/overlays/uart_dma.overlay")
     add(USB_BUILD if usb else BUILD, "firmware/CMakeLists.txt", lambda p: firmware_cmake(p, envs))

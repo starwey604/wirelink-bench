@@ -1,0 +1,9 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+/ {
+	wirelink_uart: wirelink-uart {
+		compatible = "wirelink,uart";
+		uart = <&uart1>;
+		rx-fifo-size = <4096>;
+	};
+};

@@ -1,0 +1,10 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+/ {
+	wirelink_usb: wirelink-usb {
+		compatible = "wirelink,usb-bulk";
+		pid = <0x574c>;
+		product = "wlb_wirelink_bulk";
+		max-power = <100>;
+	};
+};

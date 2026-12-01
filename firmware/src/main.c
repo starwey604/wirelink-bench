@@ -12,9 +12,7 @@
 #include <zephyr/sys/printk.h>
 
 #if defined(CONFIG_WLB_FW_IMPL_WIRELINK_USB_BULK)
-#include "wirelink/zephyr/usb_bulk.h"
-
-wl_err_t wlb_fw_usb_pre_init(void);
+int wlb_fw_usb_pre_init(void);
 #elif defined(CONFIG_WLB_FW_TRANSPORT_USB)
 #include <sample_usbd.h>
 #include <zephyr/usb/usbd.h>
@@ -722,7 +720,7 @@ static void clear_uart_pending(const struct device *uart) {
 
 int main(void) {
 #if defined(CONFIG_WLB_FW_IMPL_WIRELINK_USB_BULK)
-  if (wlb_fw_usb_pre_init() != WL_OK || wl_zephyr_usb_bulk_device_enable() != WL_OK) {
+  if (wlb_fw_usb_pre_init() != 0) {
     printk("WLB_FATAL usb_init\n");
     return 1;
   }
