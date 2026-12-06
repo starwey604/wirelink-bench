@@ -28,6 +28,7 @@ import tomllib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from wlb_groups import USB_GROUP as IMPL_GROUP, comparison_lines
 from wlb_code_metrics import add_codeloc_parser, collect_code_metrics, format_code_metrics_md
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -71,44 +72,19 @@ BOARD_PROFILES = {
     },
 }
 
-ALL_IMPLS = [
-    "empty",
-    "empty_usb",
-    "raw_usb_bulk",
-    "wirelink_usb_bulk",
-    "nanopb_usb_bulk",
-    "raw_cdc",
-    "nanopb_cdc",
-    "libcsp_cdc",
-    "erpc_cdc",
-]
-BENCH_IMPLS = [
-    "raw_usb_bulk",
-    "wirelink_usb_bulk",
-    "nanopb_usb_bulk",
-    "raw_cdc",
-    "nanopb_cdc",
-    "libcsp_cdc",
-    "erpc_cdc",
-]
-BULK_IMPLS = {"empty_usb", "raw_usb_bulk", "wirelink_usb_bulk", "nanopb_usb_bulk"}
-CDC_IMPLS = {"raw_cdc", "nanopb_cdc", "libcsp_cdc", "erpc_cdc"}
-
-HOST_CLIENT_BIN = {
-    "raw_usb_bulk": "usb_raw_bulk_client",
-    "wirelink_usb_bulk": "usb_wirelink_bulk_client",
-    "nanopb_usb_bulk": "usb_nanopb_bulk_client",
-    "raw_cdc": "usb_raw_cdc_client",
-    "nanopb_cdc": "usb_nanopb_cdc_client",
-    "libcsp_cdc": "usb_libcsp_cdc_client",
-    "erpc_cdc": "usb_erpc_cdc_client",
-}
+BENCH_IMPLS = list(IMPL_GROUP)
+ALL_IMPLS = ["empty", "empty_usb", *BENCH_IMPLS]
+BULK_IMPLS = {"empty_usb", *(im for im in BENCH_IMPLS if "_usb_bulk" in im)}
+CDC_IMPLS = {im for im in BENCH_IMPLS if im.endswith("_cdc")}
+HOST_CLIENT_BIN = {im: "usb_" + im.replace("_usb_bulk", "_bulk") + "_client" for im in BENCH_IMPLS}
 
 IMPL_META = {
     "empty": ("none", "空固件基线（S10 全局参照）"),
     "empty_usb": ("USBD 空壳", "Zephyr Next USBD 空壳基线（S10 USB 增量参照）"),
     "raw_usb_bulk": ("USB Bulk", "无协议 / 8 B 信封 + Vendor Bulk(ZLP) / Bulk 物理下限"),
     "wirelink_usb_bulk": ("USB Bulk", "schema 节点 / Native 无 COBS+CRC + wl_zephyr_usb_bulk <-> astrial_usb"),
+    "wirelink_usb_bulk_session": ("USB Bulk", "原生 USB Bulk / Wirelink 会话租约 500 ms"),
+    "libcsp_rdp_cdc": ("USB CDC-ACM", "持久 RDP 连接 / KISS+CRC32 / 窗口 8，关闭延迟 ACK"),
     "nanopb_usb_bulk": ("USB Bulk", "protobuf(nanopb) / 8 B 信封 + Vendor Bulk(ZLP) / 同管道公平对照"),
     "raw_cdc": ("USB CDC-ACM", "无协议 / 4 B 帧头 + 8 B 信封 / CDC 物理下限"),
     "nanopb_cdc": ("USB CDC-ACM", "protobuf(nanopb) / COBS+CRC16 + 8 B 信封 / CDC-ACM"),
@@ -277,7 +253,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             dtc_files = [prof["empty_dtc"]] if prof["empty_dtc"] else []
         elif impl in BULK_IMPLS:
             dtc_files = [prof["bulk_dtc"]]
-            if impl == "wirelink_usb_bulk":
+            if impl in ("wirelink_usb_bulk", "wirelink_usb_bulk_session"):
                 dtc_files.append("overlays/wirelink_usb_bulk.overlay")
         else:
             dtc_files = [prof["cdc_dtc"]]
@@ -436,8 +412,8 @@ def format_footprint_md(entries: dict[str, dict]) -> str:
     has_dram0 = any("esp32" in e.get("elf", "") for e in entries.values())
     bss_hdr = "`.dram0.bss`" if has_dram0 else "`.bss`"
     lines = [
-        f"| 目标 | Flash/ROM (B) | Δ vs `empty` | Δ vs `empty_usb` | 静态 RAM (B) | Δ vs `empty` | Δ vs `empty_usb` | {bss_hdr} | 堆符号 |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---|",
+        f"| 目标 | 分组 | Flash/ROM (B) | Δ vs `empty` | Δ vs `empty_usb` | 静态 RAM (B) | Δ vs `empty` | Δ vs `empty_usb` | {bss_hdr} | 堆符号 |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     for name, e in entries.items():
         dr0 = f"{e['rom_delta']:+d}" if "rom_delta" in e else "—"
@@ -446,7 +422,7 @@ def format_footprint_md(entries: dict[str, dict]) -> str:
         dmu = f"{e['ram_delta_usb']:+d}" if "ram_delta_usb" in e else "—"
         heap = ",".join(e["heap_symbols"]) if e["heap_symbols"] else "0（零堆）"
         lines.append(
-            f"| `{name}` | {e['rom_bytes']:,} | {dr0} | {dru} | {e['ram_bytes']:,} | {dm0} | {dmu} | "
+            f"| `{name}` | {IMPL_GROUP.get(name.removesuffix('_server'), '基线')} | {e['rom_bytes']:,} | {dr0} | {dru} | {e['ram_bytes']:,} | {dm0} | {dmu} | "
             f"{e['dram_bss']:,} | {heap} |"
         )
     dma_flags = {e.get("dwc2_dma") for e in entries.values() if "dwc2_dma" in e}
@@ -571,7 +547,7 @@ def reset_board_and_usb(
         if raw:
             line = raw.decode("utf-8", errors="replace").strip()
             if line.startswith("WLB_READY "):
-                if "role=server" not in line or f"impl={expect_impl}" not in line:
+                if "role=server" not in line or f"impl={expect_impl}" not in line.split():
                     ser.close()
                     raise RuntimeError(f"{port} mismatch: got {line!r}, expected {expect_impl}_server")
                 ser.write(b"\nPING\n")
@@ -650,8 +626,8 @@ def wait_proc_ready(proc: subprocess.Popen, timeout: float) -> None:
             return
         if not line:
             break
-    err = proc.stderr.read() if proc.stderr else ""
     proc.kill()
+    _, err = proc.communicate()
     raise RuntimeError(f"{proc.args[0]} did not become READY: {err}")
 
 
@@ -668,7 +644,7 @@ def run_usb_pair(
         f"RUN {case['baud']} {case['kind']} {case['size']} {case['window']} "
         f"{case['count']} {case['warmup']} {case['rate_hz']} {timeout_ms}\n"
     ).encode()
-    per_op_budget = 0.25 if impl == "libcsp_cdc" else 0.05
+    per_op_budget = 0.35 if impl in ("libcsp_cdc", "libcsp_rdp_cdc") else 0.05
     case_timeout_s = max(30.0, (case["count"] + case["warmup"]) * per_op_budget + 20.0)
     cli_args = [
         str(host_bin),
@@ -695,11 +671,16 @@ def run_usb_pair(
             text=True,
             preexec_fn=host_preexec(host_cpu),
         )
-        wait_proc_ready(proc, 5.0)
-        srv_ser.reset_input_buffer()
-        srv_ser.write(mcu_cmd)
-        server_rep = read_json_and_idle(srv_ser, case_timeout_s)
-        out, err = proc.communicate(timeout=case_timeout_s)
+        try:
+            wait_proc_ready(proc, 5.0)
+            srv_ser.reset_input_buffer()
+            srv_ser.write(mcu_cmd)
+            server_rep = read_json_and_idle(srv_ser, case_timeout_s)
+            out, err = proc.communicate(timeout=case_timeout_s)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
         if proc.returncode != 0:
             raise RuntimeError(f"{host_bin.name} failed ({proc.returncode}): {err}\n{out}")
         return server_rep, last_json(out)
@@ -770,12 +751,14 @@ def write_summary(run_dir: Path, manifest: dict, records: list[dict], footprint:
     impls = manifest["impls"]
     lines += [
         "## 实现口径说明\n",
-        "| 实现 | 传输层 | 说明 |",
-        "|---|---|---|",
-        *[f"| `{im}` | {IMPL_META[im][0]} | {IMPL_META[im][1]} |" for im in impls],
+        "| 实现 | 分组 | 传输层 | 说明 |",
+        "|---|---|---|---|",
+        *[f"| `{im}` | {IMPL_GROUP[im]} | {IMPL_META[im][0]} | {IMPL_META[im][1]} |" for im in impls],
         "",
     ]
 
+    lines += comparison_lines(IMPL_GROUP, impls,
+                              (r for r in records if case_passed(r["case"], r["server"], r["client"])))
     sids = []
     for rec in records:
         if rec["case"]["scenario_id"] not in sids:
@@ -791,8 +774,8 @@ def write_summary(run_dir: Path, manifest: dict, records: list[dict], footprint:
         combos = sorted({(r["case"]["size"], r["case"]["window"], r["case"]["rate_hz"]) for r in sub})
         if kind == "mixed":
             lines += [
-                "| 实现 | 背景目标 / 实发 (Hz) | Add RTT p50 / p99 / max (µs) | 相对空载 (×) | 未发时隙 / 在途丢失 | RPC 失败 / 超时 |",
-                "|---|---:|---:|---:|---:|---:|",
+                "| 实现 | 分组 | 背景目标 / 实发 (Hz) | Add RTT p50 / p99 / max (µs) | 相对空载 (×) | 未发时隙 / 在途丢失 | RPC 失败 / 超时 |",
+                "|---|---|---:|---:|---:|---:|---:|",
             ]
             for im in impls:
                 group = [r for r in sub if r["impl"] == im]
@@ -817,7 +800,7 @@ def write_summary(run_dir: Path, manifest: dict, records: list[dict], footprint:
                     timeouts = sum(r["client"]["timeouts"] for r in rows)
                     loss = f"{lost}/{sent} ({lost / sent:.2%})" if sent else "—"
                     lines.append(
-                        f"| `{im}` | {rate} / {actual:.1f} | {lat} | {' / '.join(ratios)} | "
+                        f"| `{im}` | {IMPL_GROUP[im]} | {rate} / {actual:.1f} | {lat} | {' / '.join(ratios)} | "
                         f"{missed} / {loss} | {failures} / {timeouts} |"
                     )
             lines.append("")
@@ -825,8 +808,8 @@ def write_summary(run_dir: Path, manifest: dict, records: list[dict], footprint:
         if kind in ("rpc", "echo"):
             hdr_tput = "吞吐 (ops/s)" if kind == "rpc" else "往返吞吐 (ops/s, 双向 KB/s)"
             lines += [
-                f"| 条件 | 实现 | {hdr_tput} | RTT p50/p99/max (µs) | Host CPU (µs/op) | MCU CPU (µs/op) | 错误/阻塞 |",
-                "|---|---|---:|---:|---:|---:|---|",
+                f"| 条件 | 实现 | 分组 | {hdr_tput} | RTT p50/p99/max (µs) | Host CPU (µs/op) | MCU CPU (µs/op) | 错误/阻塞 |",
+                "|---|---|---|---:|---:|---:|---:|---|",
             ]
             for sz, win, rate in combos:
                 cond = f"size={sz} B, win={win}"
@@ -848,13 +831,13 @@ def write_summary(run_dir: Path, manifest: dict, records: list[dict], footprint:
                     tput_s = f"{ops:,.1f}" if kind == "rpc" else f"{ops:,.1f} ({2.0 * ops * sz / 1024.0:,.1f} KB/s)"
                     flag = "" if ok else " **FAIL**"
                     lines.append(
-                        f"| {cond} | `{im}` | {tput_s} | {p50:.1f} / {p99:.1f} / {mx:.1f} | "
+                        f"| {cond} | `{im}` | {IMPL_GROUP[im]} | {tput_s} | {p50:.1f} / {p99:.1f} / {mx:.1f} | "
                         f"{hcpu:.1f} | {mcpu:.1f} | err={errs}, wb={wb}{flag} |"
                     )
         else:
             lines += [
-                "| 条件 | 实现 | 接收速率 (msg/s, KB/s) | 丢包率 | 间隔 p50/p99/max (µs) | MCU Pub CPU (µs/op) | Host Sub CPU (µs/op) | 状态 |",
-                "|---|---|---:|---:|---:|---:|---:|---|",
+                "| 条件 | 实现 | 分组 | 接收速率 (msg/s, KB/s) | 丢包率 | 间隔 p50/p99/max (µs) | MCU Pub CPU (µs/op) | Host Sub CPU (µs/op) | 状态 |",
+                "|---|---|---|---:|---:|---:|---:|---:|---|",
             ]
             for sz, win, rate in combos:
                 cond = f"size={sz} B, {'满速' if rate == 0 else f'{rate} Hz'}"
@@ -876,7 +859,7 @@ def write_summary(run_dir: Path, manifest: dict, records: list[dict], footprint:
                     corrupt = sum(c.get("corrupt", 0) for c in clis)
                     io_err = sum(c.get("io_errors", 0) + s.get("io_errors", 0) for s, c in pairs)
                     lines.append(
-                        f"| {cond} | `{im}` | {rrate:,.1f} ({kbps:,.1f} KB/s) | {loss:.2f}% | "
+                        f"| {cond} | `{im}` | {IMPL_GROUP[im]} | {rrate:,.1f} ({kbps:,.1f} KB/s) | {loss:.2f}% | "
                         f"{p50:.1f} / {p99:.1f} / {mx:.1f} | {pcpu:.1f} | {scpu:.1f} | "
                         f"{'OK' if ok else '**FAIL**'} (corrupt={corrupt}, io_err={io_err}) |"
                     )

@@ -2,6 +2,7 @@
 #ifndef WLB_LIBCSP_COMMON_H_
 #define WLB_LIBCSP_COMMON_H_
 
+#include "csp_bench.h"
 #include "envelope.h"
 #include "wlb/wlb.h"
 
@@ -16,14 +17,6 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-enum {
-  WLB_CSP_SERVER_ADDR = 1,
-  WLB_CSP_CLIENT_ADDR = 2,
-  WLB_CSP_PORT_ADD = 10,
-  WLB_CSP_PORT_ECHO = 11,
-  WLB_CSP_PORT_SAMPLE = 12,
-  WLB_CSP_PORT_REPLY = 13,
-};
 
 static inline void wlb_csp_put_i32(uint8_t *b, int32_t v) { put_le32(b, (uint32_t)v); }
 static inline int32_t wlb_csp_get_i32(const uint8_t *b) { return (int32_t)get_le32(b); }

@@ -1,5 +1,14 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#ifdef WLB_WIRELINK_SESSION
+#include "bench_session.h"
+extern "C" {
+#include "session_poll.h"
+}
+#define WLB_IMPL "wirelink_usb_bulk_session"
+#else
 #include "bench.h"
+#define WLB_IMPL "wirelink_usb_bulk"
+#endif
 #include "wirelink/astrial/packet_usb.hpp"
 
 extern "C" {
@@ -63,7 +72,7 @@ static int poll_node(void *ctx, int timeout_ms) {
 
 int main(int argc, char **argv) {
   wlb_args_t args;
-  if (!wlb_parse_args(argc, argv, "wirelink_usb_bulk", &args)) return 2;
+  if (!wlb_parse_args(argc, argv, WLB_IMPL, &args)) return 2;
   g_call_timeout_ms = args.timeout_ms;
 
   wirelink::astrial::PacketUsbConfig cfg;
@@ -79,10 +88,17 @@ int main(int argc, char **argv) {
   int status;
   if (args.kind == WLB_TELEMETRY) {
     status = wlb_run_subscriber(&args, poll_node, nullptr);
+#ifdef WLB_WIRELINK_SESSION
+  } else if (wait_session(&g_node.node, WL_SESSION_ACTIVE, args.timeout_ms) < 0) {
+    status = 1;
+#endif
   } else {
     const wlb_client_ops_t ops = {submit, poll_node};
     status = wlb_run_client(&args, &ops, nullptr);
   }
+#ifdef WLB_WIRELINK_SESSION
+  close_session(&g_node.node, 30);
+#endif
   wlb_wl_close(&g_node.node);
   usb.stop();
   return status;

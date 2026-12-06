@@ -11,6 +11,9 @@ config WLB_FW_USB_BULK
 config WLB_FW_USB_CDC
 	bool
 
+config WLB_FW_WIRELINK_USB_DEVICE
+	bool
+
 choice WLB_FW_IMPL
 	prompt "Benchmark implementation"
 	default WLB_FW_IMPL_WIRELINK_IRQ
@@ -50,6 +53,13 @@ config WLB_FW_IMPL_WIRELINK_USB_BULK
 	bool "Wirelink (native/NONE + wl_zephyr_usb_bulk)"
 	select WLB_FW_TRANSPORT_USB
 	select WLB_FW_USB_BULK
+	select WLB_FW_WIRELINK_USB_DEVICE
+
+config WLB_FW_IMPL_WIRELINK_USB_BULK_SESSION
+	bool "Wirelink session (500 ms lease over native USB bulk)"
+	select WLB_FW_TRANSPORT_USB
+	select WLB_FW_USB_BULK
+	select WLB_FW_WIRELINK_USB_DEVICE
 
 config WLB_FW_IMPL_NANOPB_USB_BULK
 	bool "nanopb over USB Vendor Bulk (8 B envelope)"
@@ -68,6 +78,11 @@ config WLB_FW_IMPL_NANOPB_CDC
 
 config WLB_FW_IMPL_LIBCSP_CDC
 	bool "libcsp v2.1 (KISS + CRC32 over USB CDC-ACM)"
+	select WLB_FW_TRANSPORT_USB
+	select WLB_FW_USB_CDC
+
+config WLB_FW_IMPL_LIBCSP_RDP_CDC
+	bool "libcsp RDP over KISS + CRC32 / USB CDC-ACM"
 	select WLB_FW_TRANSPORT_USB
 	select WLB_FW_USB_CDC
 

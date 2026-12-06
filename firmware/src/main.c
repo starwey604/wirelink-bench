@@ -11,7 +11,7 @@
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/printk.h>
 
-#if defined(CONFIG_WLB_FW_IMPL_WIRELINK_USB_BULK)
+#if defined(CONFIG_WLB_FW_WIRELINK_USB_DEVICE)
 int wlb_fw_usb_pre_init(void);
 #elif defined(CONFIG_WLB_FW_TRANSPORT_USB)
 #include <sample_usbd.h>
@@ -719,7 +719,7 @@ static void clear_uart_pending(const struct device *uart) {
 #endif
 
 int main(void) {
-#if defined(CONFIG_WLB_FW_IMPL_WIRELINK_USB_BULK)
+#if defined(CONFIG_WLB_FW_WIRELINK_USB_DEVICE)
   if (wlb_fw_usb_pre_init() != 0) {
     printk("WLB_FATAL usb_init\n");
     return 1;

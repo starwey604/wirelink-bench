@@ -10,12 +10,13 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from wlb_groups import USB_GROUP, X86_GROUP
+
 ROOT = Path(__file__).resolve().parent.parent
 SUITES = {
     "uart": ("raw_uart", "nanopb_cobs", "libcsp", "erpc", "wirelink_irq", "wirelink_dma"),
-    "usb": ("raw_cdc", "nanopb_cdc", "libcsp_cdc", "erpc_cdc", "raw_usb_bulk",
-            "nanopb_usb_bulk", "wirelink_usb_bulk"),
-    "x86": ("raw_udp", "nanopb", "wirelink", "libcsp", "zenoh_pico", "erpc", "zmq"),
+    "usb": tuple(USB_GROUP),
+    "x86": tuple(X86_GROUP),
 }
 MCU, BOOT, HOST, TRANSPORT = "MCU 接入 (C/C++)", "MCU 传输/USB 启动", "主机接入 (C/C++)", "主机传输胶水"
 IDL, CONF, BUILD, USB_BUILD = "Schema / IDL", "Kconfig / DTS", "CMake 构建", "Schema / 配置 / 构建"
@@ -24,7 +25,9 @@ COLUMNS = {"uart": (MCU, IDL, CONF, BUILD), "usb": (MCU, BOOT, HOST, TRANSPORT, 
            "x86": (PAIR, HEADERS, IDL, BUILD)}
 FW = "CONFIG_WLB_FW_"
 SELECTORS = {FW + s for s in ("ROLE_SERVER", "IMPL_WIRELINK_DMA", "IMPL_WIRELINK_USB_BULK",
+                              "IMPL_WIRELINK_USB_BULK_SESSION", "IMPL_LIBCSP_RDP_CDC", "WIRELINK_USB_DEVICE",
                               "IMPL_EMPTY_USB", "USB_CDC", "TRANSPORT_USB", "IMPL_EMPTY", "USB_BULK")}
+SELECTORS.add("WLB_WIRELINK_SESSION")
 ENVELOPE = "impls/common/envelope.h"
 
 # Match literals before comments; keep physical newlines so both roles use the same line IDs.
@@ -198,7 +201,7 @@ def count_c_sloc(path: Path, role_envs: list[dict]) -> int:
 
 def usb_bootstrap(path, envs):
     branches = nested(c_statements(source_lines(path)))
-    guards = [f"defined({FW}IMPL_WIRELINK_USB_BULK)", f"defined({FW}TRANSPORT_USB)"]
+    guards = [f"defined({FW}WIRELINK_USB_DEVICE)", f"defined({FW}TRANSPORT_USB)"]
     selected = [b for b in branches if isinstance(b, Conditional) and
                 [re.sub(r"\s+", "", h.arg) for h, _ in b.branches] == guards]
     if not selected:
@@ -217,7 +220,7 @@ def firmware_cmake(path, envs):
             # Implementation cascade: evaluate nested role and transport tests too.
             lines.update(role_union([block], envs))
         elif first.arg.split() in ([FW + "IMPL_ERPC", "OR", FW + "IMPL_ERPC_CDC", "OR", "CONFIG_CPP"],
-                                   [FW + "TRANSPORT_USB", "AND", "NOT", FW + "IMPL_WIRELINK_USB_BULK"]):
+                                   [FW + "TRANSPORT_USB", "AND", "NOT", FW + "WIRELINK_USB_DEVICE"]):
             # Only the opt-in C++ project / sample_usbd include, not the default C project.
             for env in envs:
                 if condition(first.arg, env, False):
@@ -247,7 +250,7 @@ def config_sloc(path):
 
 def schema(impl):
     if impl.startswith("wirelink"):
-        return ["schema/bench.wl"]
+        return ["schema/bench_session.wl" if impl.endswith("_session") else "schema/bench.wl"]
     if impl.startswith("nanopb") or impl == "zmq":
         return ["schema/bench.proto", "schema/bench.options"]
     return ["schema/bench.erpc"] if impl.startswith("erpc") else []
@@ -259,6 +262,15 @@ def x86_files(impl, add):
     sources = [base / f"{role}.{ext}" for role in ("server", "client")]
     helpers = [base / h for h in ("common.h", "common.hpp", "wl_poll.h", "config/erpc_config.h")
                if (ROOT / base / h).is_file()]
+    if impl in ("wirelink", "wirelink_session"):
+        helpers.extend(Path("impls/wirelink") / h for h in ("udp_server.h", "udp_client.h"))
+    if impl == "wirelink_session":
+        helpers.extend([base / "session_poll.h", Path("impls/wirelink/wl_poll.h")])
+    if impl in ("libcsp", "libcsp_rdp"):
+        helpers.append(Path("impls/common/csp_bench.h"))
+    if impl == "libcsp_rdp":
+        helpers.extend([base / "client_loop.h", Path("impls/libcsp/common.h"),
+                        Path("impls/common/csp_rdp_server.h")])
     envelope = any(re.match(r'\s*#\s*include\s*[<"](?:[^">]*/)?envelope\.h[">]', line)
                    for p in sources + helpers for line in source_lines(ROOT / p))
     for path in sources:
@@ -270,6 +282,16 @@ def x86_files(impl, add):
     for path in schema(impl):
         add(IDL, path)
     add(BUILD, base / "CMakeLists.txt")
+    # Session targets consume the same subproject configuration, not the
+    # stateless executable definitions that follow it.
+    parent = {"libcsp_rdp": "libcsp", "wirelink_session": "wirelink"}.get(impl)
+    if parent:
+        def setup_sloc(path):
+            lines = source_lines(path)
+            target_setup = ("set(_schema", "foreach(role", "get_target_property")
+            end = next(i for i, line in enumerate(lines) if line.startswith(target_setup))
+            return sum(bool(line.strip()) for line in lines[:end])
+        add(BUILD, Path("impls") / parent / "CMakeLists.txt", setup_sloc)
     return f"`{base}/`" + (" + `envelope.h`" if envelope else "")
 
 
@@ -278,7 +300,10 @@ def firmware_files(suite, impl, board, add):
     cdc = impl.endswith("_cdc")
     env = {k: False for k in SELECTORS}
     env.update({FW + "IMPL_" + name.upper(): name == impl for name in SUITES["uart"] + SUITES["usb"]})
-    env.update({"CONFIG_CPP": impl.startswith("erpc"), FW + "USB_CDC": cdc,
+    wirelink_bulk = impl in ("wirelink_usb_bulk", "wirelink_usb_bulk_session")
+    env.update({FW + "WIRELINK_USB_DEVICE": wirelink_bulk,
+                "WLB_WIRELINK_SESSION": impl == "wirelink_usb_bulk_session",
+                "CONFIG_CPP": impl.startswith("erpc"), FW + "USB_CDC": cdc,
                 FW + "TRANSPORT_USB": usb, FW + "USB_BULK": usb and not cdc})
     envs = [{**env, FW + "ROLE_SERVER": role} for role in ([True] if usb else [True, False])]
 
@@ -286,39 +311,52 @@ def firmware_files(suite, impl, board, add):
         return count_c_sloc(path, envs)
 
     stem = {"raw_cdc": "raw_uart", "nanopb_cdc": "nanopb_cobs", "erpc_cdc": "erpc",
+            "wirelink_usb_bulk_session": "wirelink_usb_bulk", "libcsp_rdp_cdc": "libcsp",
             "libcsp_cdc": "libcsp", "wirelink_irq": "wirelink", "wirelink_dma": "wirelink"}.get(impl, impl)
     filename = f"impl_{stem}." + ("cpp" if stem == "erpc" else "c")
     add(MCU, "firmware/src/" + filename, firmware_sloc)
     if impl.startswith(("raw", "nanopb", "libcsp")):
         add(MCU, ENVELOPE, firmware_sloc)
+    if stem == "libcsp":
+        add(MCU, "impls/common/csp_bench.h")
+    if impl == "libcsp_rdp_cdc":
+        add(MCU, "impls/common/csp_rdp_server.h")
     if stem == "erpc":
         add(MCU, "firmware/erpc_config/erpc_config.h", firmware_sloc)
     note = f"`{filename}`"
     if usb:
-        if not cdc and impl != "wirelink_usb_bulk":
+        if not cdc and not wirelink_bulk:
             for ext in ("h", "c"):
                 add(BOOT, f"firmware/src/usb_bulk_raw.{ext}", firmware_sloc)
         add(BOOT, "firmware/src/main.c", lambda p: usb_bootstrap(p, envs))
         client = impl.replace("_usb_bulk", "_bulk") + "_client"
-        ext = "cpp" if impl in ("wirelink_usb_bulk", "erpc_cdc") else "c"
-        add(HOST, f"impls/usb/{client}.{ext}")
+        ext = "cpp" if wirelink_bulk or impl == "erpc_cdc" else "c"
+        source = "wirelink_bulk_client" if wirelink_bulk else client
+        add(HOST, f"impls/usb/{source}.{ext}", firmware_sloc if wirelink_bulk else None)
+        if impl == "wirelink_usb_bulk_session":
+            add(HOST, "impls/wirelink_session/session_poll.h")
+        if stem == "libcsp":
+            for suffix in ("c", "h"):
+                add(TRANSPORT, f"impls/usb/csp_cdc_link.{suffix}")
+        if impl == "libcsp_rdp_cdc":
+            add(HOST, "impls/libcsp_rdp/client_loop.h")
         if impl == "erpc_cdc":
             for h in ("common.hpp", "config/erpc_config.h"):
                 add(HOST, "impls/erpc/" + h)
-        if impl == "wirelink_usb_bulk":
+        if wirelink_bulk:
             add(HOST, "impls/wirelink/wl_poll.h")
         else:
             glue = "tty_host" if cdc else "usb_bulk_host"
             for ext in ("h", "c"):
                 add(TRANSPORT, f"impls/usb/{glue}.{ext}")
-        note = f"`{filename}` + `{client}`"
+        note = f"`{filename}` + `{source}.{ext}`"
 
     for path in schema(impl):
         add(USB_BUILD if usb else IDL, path)
     add(USB_BUILD if usb else CONF, f"firmware/conf/{impl}.conf", config_sloc)
     if usb:
         add(USB_BUILD, f"firmware/overlays/{board}_usb_{'cdc' if cdc else 'bulk'}.overlay")
-        if impl == "wirelink_usb_bulk":
+        if wirelink_bulk:
             add(USB_BUILD, "firmware/overlays/wirelink_usb_bulk.overlay")
         add(USB_BUILD, "impls/usb/CMakeLists.txt", lambda p: host_cmake(p, "usb_" + client))
     elif impl == "wirelink_irq":
@@ -368,11 +406,14 @@ def format_code_metrics_md(data: dict) -> str:
         return "\n\n".join(f"### {s['suite'].upper()}\n\n{format_code_metrics_md(s)}" for s in data["suites"])
     columns = COLUMNS[suite]
     notes = "文件明细 / 备注" if suite == "uart" else "备注"
-    lines = ["| " + " | ".join(("实现", *columns, "总计 (SLOC)", notes)) + " |",
-             "|---|" + "---:|" * (len(columns) + 1) + "---|"]
+    groups = {"usb": USB_GROUP, "x86": X86_GROUP}.get(suite)
+    labels = ("实现", "分组") if groups else ("实现",)
+    lines = ["| " + " | ".join((*labels, *columns, "总计 (SLOC)", notes)) + " |",
+             "|" + "---|" * len(labels) + "---:|" * (len(columns) + 1) + "---|"]
     for row in data["rows"]:
         values = " | ".join(str(row["counts"][c]) for c in columns)
-        lines.append(f"| `{row['impl']}` | {values} | {row['total']} | {row['note']} |")
+        group = f" {groups.get(row['impl'], '—')} |" if groups else ""
+        lines.append(f"| `{row['impl']}` |{group} {values} | {row['total']} | {row['note']} |")
     scope = {"uart": "双板按 server/client 有效行的并集计数。",
              "usb": f"MCU 只计 server，使用 `{data.get('board')}` overlay；"
                     "非 Wirelink 实现只计仓内 USB 启动胶水，不计 Zephyr 外部 `sample_usbd` 样板。",

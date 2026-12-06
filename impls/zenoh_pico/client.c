@@ -30,11 +30,14 @@ typedef struct {
   uint32_t slot;
   uint32_t seq;
   uint8_t kind;
+  _Atomic bool in_use;
   _Atomic uint8_t done;
 } call_slot_ctx_t;
 
 static rpc_ring_t g_rpc_ring;
-static call_slot_ctx_t g_slot_ctx[WLB_MAX_WINDOW];
+/* Reply delivery releases the harness slot. The query closure may live
+ * longer (until Zenoh receives FINAL), so lease its context separately. */
+static call_slot_ctx_t g_contexts[ZP_RPC_RING_CAP];
 static z_owned_querier_t g_q_add, g_q_echo;
 
 static void rpc_push(const rpc_item_t *item) {
@@ -74,14 +77,23 @@ static void on_reply(z_loaned_reply_t *reply, void *arg) {
 
 static void on_reply_drop(void *arg) {
   call_slot_ctx_t *sc = arg;
-  if (atomic_exchange_explicit(&sc->done, 1U, memory_order_relaxed) != 0U) return;
-  const rpc_item_t item = {.kind = sc->kind, .slot = sc->slot, .seq = sc->seq, .ok = false};
-  rpc_push(&item);
+  if (atomic_exchange_explicit(&sc->done, 1U, memory_order_relaxed) == 0U) {
+    const rpc_item_t item = {.kind = sc->kind, .slot = sc->slot, .seq = sc->seq, .ok = false};
+    rpc_push(&item);
+  }
+  atomic_store_explicit(&sc->in_use, false, memory_order_release);
 }
 
 static int submit(void *ctx, const wlb_call_t *call) {
   (void)ctx;
-  call_slot_ctx_t *sc = &g_slot_ctx[call->slot];
+  call_slot_ctx_t *sc = NULL;
+  for (size_t i = 0; i < ZP_RPC_RING_CAP; ++i) {
+    if (!atomic_load_explicit(&g_contexts[i].in_use, memory_order_acquire)) {
+      sc = &g_contexts[i];
+      break;
+    }
+  }
+  if (!sc) return WLB_SUBMIT_WOULD_BLOCK;
   sc->slot = call->slot;
   sc->seq = call->seq;
   sc->kind = (uint8_t)call->kind;
@@ -102,6 +114,7 @@ static int submit(void *ctx, const wlb_call_t *call) {
   z_querier_get_options_default(&opts);
   opts.payload = z_move(req_bytes);
 
+  atomic_store_explicit(&sc->in_use, true, memory_order_relaxed);
   z_owned_closure_reply_t cb;
   z_closure(&cb, on_reply, on_reply_drop, sc);
 

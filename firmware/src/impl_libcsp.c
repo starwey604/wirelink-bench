@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include "csp_bench.h"
 #include "envelope.h"
 #include "fault.h"
 
@@ -9,14 +10,6 @@
 #include <zephyr/kernel.h>
 #include <zephyr/sys/atomic.h>
 
-enum {
-  WLB_CSP_SERVER_ADDR = 1,
-  WLB_CSP_CLIENT_ADDR = 2,
-  WLB_CSP_PORT_ADD = 10,
-  WLB_CSP_PORT_ECHO = 11,
-  WLB_CSP_PORT_SAMPLE = 12,
-  WLB_CSP_PORT_REPLY = 13,
-};
 
 #define CSP_RX_RING_SIZE 8192U
 #define CSP_TX_RING_SIZE 8192U
@@ -43,6 +36,12 @@ static csp_iface_t g_iface;
 static csp_kiss_interface_data_t g_kiss_data;
 static csp_socket_t g_sock;
 static bool g_sock_open;
+#ifdef CONFIG_WLB_FW_IMPL_LIBCSP_RDP_CDC
+#include "csp_rdp_server.h"
+static csp_conn_t *g_rpc_conn, *g_sample_conn;
+static bool g_mixed;
+static void csp_close_fw(void);
+#endif
 
 static uint32_t g_io_errors;
 static uint32_t g_tx_busy;
@@ -202,6 +201,9 @@ static void csp_init_once(void) {
 
   csp_conf.dedup = CSP_DEDUP_OFF;
   csp_init();
+#ifdef CONFIG_WLB_FW_IMPL_LIBCSP_RDP_CDC
+  csp_rdp_set_opt(8, 10000, 3000, 0, 100, 2);
+#endif
 
   memset(&g_kiss_data, 0, sizeof(g_kiss_data));
   g_kiss_data.tx_func = kiss_uart_tx;
@@ -268,7 +270,11 @@ static int csp_open(const struct device *uart, uint32_t baud, wlb_kind_t kind) {
 #if defined(CONFIG_WLB_FW_ROLE_SERVER)
   if (kind != WLB_TELEMETRY) {
     memset(&g_sock, 0, sizeof(g_sock));
+#ifdef CONFIG_WLB_FW_IMPL_LIBCSP_RDP_CDC
+    g_sock.opts = CSP_SO_RDPREQ;
+#else
     g_sock.opts = CSP_SO_CONN_LESS;
+#endif
     if (csp_bind(&g_sock, CSP_ANY) != CSP_ERR_NONE || csp_listen(&g_sock, 0) != CSP_ERR_NONE) {
       return -1;
     }
@@ -292,11 +298,32 @@ static int csp_open(const struct device *uart, uint32_t baud, wlb_kind_t kind) {
   atomic_set(&g_active, 1);
   uart_irq_callback_user_data_set(uart, uart_isr, NULL);
   uart_irq_rx_enable(uart);
+#ifdef CONFIG_WLB_FW_IMPL_LIBCSP_RDP_CDC
+  g_mixed = kind == WLB_MIXED;
+  if (kind == WLB_TELEMETRY) {
+    g_sample_conn = csp_connect(CSP_PRIO_NORM, WLB_CSP_CLIENT_ADDR, WLB_CSP_PORT_SAMPLE,
+                                2000, CSP_O_RDP);
+    if (!g_sample_conn) {
+      csp_close_fw();
+      return -1;
+    }
+  }
+#endif
   return 0;
 }
 
 static void csp_close_fw(void) {
   if (g_uart == NULL) return;
+#ifdef CONFIG_WLB_FW_IMPL_LIBCSP_RDP_CDC
+  if (g_sock_open) {
+    csp_conn_t *pending;
+    while ((pending = csp_accept(&g_sock, 0)) != NULL) csp_close(pending);
+  }
+  csp_close(g_sample_conn);
+  g_sample_conn = NULL;
+  csp_close(g_rpc_conn);
+  g_rpc_conn = NULL;
+#endif
   for (int i = 0; i < 200 && tx_ring_used() > 0U; ++i) k_msleep(1);
   atomic_set(&g_active, 0);
   uart_irq_tx_disable(g_uart);
@@ -341,11 +368,45 @@ static int csp_publish(uint32_t seq, uint64_t t_ns, const uint8_t *data, size_t 
   put_le64(pkt->data + 4, t_ns);
   if (length > 0U) memcpy(pkt->data + 12, data, length);
   pkt->length = (uint16_t)(12U + length);
+#ifdef CONFIG_WLB_FW_IMPL_LIBCSP_RDP_CDC
+  csp_send(g_sample_conn, pkt);
+#else
   csp_sendto(CSP_PRIO_NORM, WLB_CSP_CLIENT_ADDR, WLB_CSP_PORT_SAMPLE, WLB_CSP_PORT_SAMPLE,
              CSP_O_NONE, pkt);
+#endif
   return WLB_SUBMIT_OK;
 }
 
+#ifdef CONFIG_WLB_FW_IMPL_LIBCSP_RDP_CDC
+static int serve_rdp(int timeout_ms) {
+  /* In mixed mode the host opens both streams before starting Add calls.
+   * Accept both before serving Add #0, which starts the publication clock. */
+  if (!g_rpc_conn || (g_mixed && !g_sample_conn)) {
+    csp_conn_t *conn = csp_accept(&g_sock, timeout_ms);
+    if (!conn) return 0;
+    const int port = csp_conn_dport(conn);
+    if (port == WLB_CSP_PORT_SAMPLE && g_mixed && !g_sample_conn) g_sample_conn = conn;
+    else if ((port == WLB_CSP_PORT_ADD || port == WLB_CSP_PORT_ECHO) && !g_rpc_conn) g_rpc_conn = conn;
+    else csp_close(conn);
+    return 0;
+  }
+  /* Positive RDP reads wait for at least conn_timeout. In mixed mode the
+   * same loop must also schedule Sample, even when no Add request arrives. */
+  csp_packet_t *pkt = csp_read(g_rpc_conn, g_mixed ? 0 : timeout_ms);
+  if (!pkt && g_mixed && timeout_ms > 0 && csp_conn_is_active(g_rpc_conn) && !wlb_stop_requested()) {
+    k_usleep(200);
+    pkt = csp_read(g_rpc_conn, 0);
+  }
+  for (; pkt; pkt = csp_read(g_rpc_conn, 0)) {
+    if (rdp_reply(g_rpc_conn, pkt, WLB_FW_MAX_PAYLOAD)) wlb_note_event();
+  }
+  if (!csp_conn_is_active(g_rpc_conn)) {
+    csp_close(g_rpc_conn);
+    g_rpc_conn = NULL;
+  }
+  return 0;
+}
+#else
 static void handle_server_pkt(csp_packet_t *req) {
   if (req->id.dport == WLB_CSP_PORT_ADD) {
     if (req->length != 12U) {
@@ -388,6 +449,8 @@ static void handle_server_pkt(csp_packet_t *req) {
   csp_buffer_free(req);
 }
 
+#endif
+
 static int csp_poll(int timeout_ms) {
   if (!g_sock_open) {
     if (timeout_ms > 0) {
@@ -400,12 +463,16 @@ static int csp_poll(int timeout_ms) {
     }
     return 0;
   }
+#ifdef CONFIG_WLB_FW_IMPL_LIBCSP_RDP_CDC
+  return serve_rdp(timeout_ms);
+#else
   csp_packet_t *pkt = csp_recvfrom(&g_sock, timeout_ms > 0 ? (uint32_t)timeout_ms : 0U);
   while (pkt != NULL) {
     handle_server_pkt(pkt);
     pkt = csp_recvfrom(&g_sock, 0U);
   }
   return 0;
+#endif
 }
 
 #else /* CONFIG_WLB_FW_ROLE_CLIENT */
@@ -499,7 +566,10 @@ static void csp_extra(wlb_fw_extra_stats_t *out) {
 }
 
 const wlb_fw_impl_t wlb_fw_impl = {
-#if defined(CONFIG_WLB_FW_USB_CDC)
+#if defined(CONFIG_WLB_FW_IMPL_LIBCSP_RDP_CDC)
+    .name = "libcsp_rdp_cdc",
+    .transport = "usb_cdc",
+#elif defined(CONFIG_WLB_FW_USB_CDC)
     .name = "libcsp_cdc",
     .transport = "usb_cdc",
 #else

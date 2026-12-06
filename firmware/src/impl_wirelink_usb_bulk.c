@@ -1,5 +1,11 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#ifdef CONFIG_WLB_FW_IMPL_WIRELINK_USB_BULK_SESSION
+#include "bench_session.h"
+#define WLB_IMPL "wirelink_usb_bulk_session"
+#else
 #include "bench.h"
+#define WLB_IMPL "wirelink_usb_bulk"
+#endif
 #include "fault.h"
 #include <wirelink/zephyr.h>
 
@@ -41,10 +47,18 @@ int32_t server_on_echo(server_node_t *self, const echo_request_t *request,
   return 0;
 }
 
+#ifdef CONFIG_WLB_FW_IMPL_WIRELINK_USB_BULK_SESSION
+void server_on_session_close(server_node_t *self, uint32_t peer_session,
+                             wl_session_close_reason_t reason) {
+  (void)self;
+  (void)peer_session;
+  (void)reason;
+}
+#endif
+
 static int wl_usb_open(const struct device *uart, uint32_t baud, wlb_kind_t kind) {
   (void)uart;
   (void)baud;
-  (void)kind;
   const uint32_t start = wlb_now_ms();
   (void)wl_zephyr_node_poll(&g_node.node, 0U);
   for (;;) {
@@ -54,6 +68,17 @@ static int wl_usb_open(const struct device *uart, uint32_t baud, wlb_kind_t kind
     if (wlb_now_ms() - start >= 2000U) return -1;
     (void)wl_zephyr_node_poll(&g_node.node, 10U);
   }
+#ifdef CONFIG_WLB_FW_IMPL_WIRELINK_USB_BULK_SESSION
+  if (kind == WLB_TELEMETRY) {
+    const uint32_t wait_start = wlb_now_ms();
+    while (wl_node_session_state(&g_node.node) != WL_SESSION_ACTIVE) {
+      if (wlb_now_ms() - wait_start >= wlb_timeout_ms()) return -1;
+      (void)wl_zephyr_node_poll(&g_node.node, 1U);
+    }
+  }
+#else
+  (void)kind;
+#endif
   wl_zephyr_usb_bulk_reset_stats(&g_transport.adapter);
   g_corrupt_frames = 0U;
   g_step_io_error = false;
@@ -106,7 +131,7 @@ static void wl_usb_extra(wlb_fw_extra_stats_t *out) {
 }
 
 const wlb_fw_impl_t wlb_fw_impl = {
-    .name = "wirelink_usb_bulk",
+    .name = WLB_IMPL,
     .transport = "usb_bulk",
     .open = wl_usb_open,
     .close = wl_usb_close,

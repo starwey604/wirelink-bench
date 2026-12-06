@@ -95,14 +95,14 @@ class CodeMetricsTest(unittest.TestCase):
             #if defined(CONFIG_WLB_FW_TRANSPORT_USB)
             shared_test_loop();
             #endif
-            #if defined(CONFIG_WLB_FW_IMPL_WIRELINK_USB_BULK)
+            #if defined(CONFIG_WLB_FW_WIRELINK_USB_DEVICE)
             #include "native.h"
             #elif defined(CONFIG_WLB_FW_TRANSPORT_USB)
             #include "sample.h"
             static void cb(void);
             #endif
             int main(void) {
-            #if defined(CONFIG_WLB_FW_IMPL_WIRELINK_USB_BULK)
+            #if defined(CONFIG_WLB_FW_WIRELINK_USB_DEVICE)
               init_native();
             #elif defined(CONFIG_WLB_FW_TRANSPORT_USB)
               init_sample(cb);
@@ -112,7 +112,7 @@ class CodeMetricsTest(unittest.TestCase):
         """)
         env = {metrics.FW + "TRANSPORT_USB": True}
         self.assertEqual(metrics.usb_bootstrap(path, [env]), 3)
-        env[metrics.FW + "IMPL_WIRELINK_USB_BULK"] = True
+        env[metrics.FW + "WIRELINK_USB_DEVICE"] = True
         self.assertEqual(metrics.usb_bootstrap(path, [env]), 2)
 
     def test_firmware_cmake_scopes_and_role_union(self):
@@ -123,7 +123,7 @@ class CodeMetricsTest(unittest.TestCase):
             else()
               project(c)
             endif()
-            if(CONFIG_WLB_FW_TRANSPORT_USB AND NOT CONFIG_WLB_FW_IMPL_WIRELINK_USB_BULK)
+            if(CONFIG_WLB_FW_TRANSPORT_USB AND NOT CONFIG_WLB_FW_WIRELINK_USB_DEVICE)
               include(sample_usbd)
             endif()
             if(CONFIG_WLB_FW_IMPL_EMPTY)
@@ -141,10 +141,37 @@ class CodeMetricsTest(unittest.TestCase):
         """)
         env = {metrics.FW + "IMPL_EMPTY": False, metrics.FW + "IMPL_ERPC": True,
                metrics.FW + "IMPL_ERPC_CDC": False, "CONFIG_CPP": True,
-               metrics.FW + "IMPL_WIRELINK_USB_BULK": False, metrics.FW + "TRANSPORT_USB": False}
+               metrics.FW + "WIRELINK_USB_DEVICE": False, metrics.FW + "TRANSPORT_USB": False}
         roles = [{**env, metrics.FW + "ROLE_SERVER": r} for r in (True, False)]
         self.assertEqual(metrics.firmware_cmake(path, roles), 6)
         self.assertEqual(metrics.firmware_cmake(path, [{**roles[0], metrics.FW + "TRANSPORT_USB": True}]), 6)
+
+    def test_session_sources_and_active_branches(self):
+        for suite, plain, session in [
+            ("x86", "wirelink", "wirelink_session"),
+            ("usb", "wirelink_usb_bulk", "wirelink_usb_bulk_session"),
+            ("usb", "libcsp_cdc", "libcsp_rdp_cdc"),
+            ("x86", "libcsp", "libcsp_rdp"),
+        ]:
+            with self.subTest(session=session):
+                def files(impl):
+                    return {f["path"]: f["sloc"] for f in metrics.metric_row(suite, impl, "esp32s3")["files"]}
+                a, b = files(plain), files(session)
+                if plain.startswith("wirelink"):
+                    self.assertIn("schema/bench_session.wl", b)
+                    self.assertNotIn("schema/bench.wl", b)
+                    self.assertIn("impls/wirelink/wl_poll.h", b)
+                    self.assertIn("impls/wirelink_session/session_poll.h", b)
+                else:
+                    self.assertIn("impls/common/csp_rdp_server.h", b)
+                    self.assertIn("impls/libcsp_rdp/client_loop.h", b)
+                    self.assertNotIn("impls/common/csp_rdp_server.h", a)
+                if plain == "wirelink_usb_bulk":
+                    for src in ("firmware/src/impl_wirelink_usb_bulk.c", "impls/usb/wirelink_bulk_client.cpp"):
+                        self.assertGreater(b[src], a[src])
+                    self.assertEqual(a["firmware/src/main.c"], b["firmware/src/main.c"])
+        self.assertEqual(metrics.SUITES["uart"], ("raw_uart", "nanopb_cobs", "libcsp", "erpc",
+                                                  "wirelink_irq", "wirelink_dma"))
 
     def test_file_breakdown_and_board_selection(self):
         data = metrics.collect_code_metrics("all", board="mcxn947")
@@ -160,7 +187,7 @@ class CodeMetricsTest(unittest.TestCase):
                     if suite["suite"] == "usb":
                         kind = "cdc" if row["impl"].endswith("_cdc") else "bulk"
                         expected = {f"firmware/overlays/mcxn947_usb_{kind}.overlay"}
-                        if row["impl"] == "wirelink_usb_bulk":
+                        if row["impl"] in ("wirelink_usb_bulk", "wirelink_usb_bulk_session"):
                             expected.add("firmware/overlays/wirelink_usb_bulk.overlay")
                         self.assertEqual(overlays, expected)
                     elif suite["suite"] == "uart":

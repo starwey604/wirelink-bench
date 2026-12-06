@@ -28,11 +28,12 @@ import tomllib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from wlb_groups import X86_GROUP as IMPL_GROUP, comparison_lines
 from wlb_code_metrics import add_codeloc_parser, collect_code_metrics, format_code_metrics_md
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BUILD = ROOT / "build" / "host"
-IMPLS = ["raw_udp", "nanopb", "wirelink", "libcsp", "zenoh_pico", "erpc", "zmq"]  # raw_udp first: floor
+IMPLS = list(IMPL_GROUP)  # raw_udp first: floor
 BENCH_IMPLS = IMPLS
 FLOOR = "raw_udp"
 IMPL_META = {
@@ -40,6 +41,8 @@ IMPL_META = {
     "nanopb": ("UDP", "protobuf + 8 B信封 / 尽力而为"),
     "wirelink": ("UDP", "schema节点 / CRC32 / 显式重试 / 4槽异步"),
     "libcsp": ("UDP", "CSP v2无连接 + CRC32"),
+    "wirelink_session": ("UDP", "Wirelink 会话租约 500 ms"),
+    "libcsp_rdp": ("UDP", "CSP v2 持久 RDP 连接 + CRC32 / 窗口 24，关闭延迟 ACK"),
     "zenoh_pico": ("TCP", "Zenoh 会话 / Queryable + PubSub"),
     "erpc": ("TCP", "eRPC IDL + CRC16 / 同步RPC + oneway"),
     "zmq": ("TCP", "ZeroMQ DEALER-ROUTER / XPUB-SUB + nanopb"),
@@ -99,7 +102,9 @@ def cmd_build(args: argparse.Namespace) -> int:
         configure += ["-G", "Ninja"]
     if args.wirelink:
         configure.append(f"-DWLB_WIRELINK_DIR={Path(args.wirelink).resolve()}")
-    if not (args.build / "CMakeCache.txt").exists() or args.wirelink:
+    if args.wlc:
+        configure.append(f"-DWLB_WLC={Path(args.wlc).resolve()}")
+    if not (args.build / "CMakeCache.txt").exists() or args.wirelink or args.wlc:
         subprocess.run(configure, check=True)
     subprocess.run(["cmake", "--build", str(args.build), "--parallel"], check=True)
     return 0
@@ -525,11 +530,12 @@ def write_summary(out: Path, code_metrics: dict | None = None) -> None:
                  f"{k} `{(v.get('rev') or '?')[:10]}`{'(dirty)' if v.get('dirty') else ''}"
                  for k, v in manifest["deps"].items()),
              ""]
-    lines += ["| 实现 | 传输 | 协议与语义口径 |", "|---|---|---|"]
+    lines += ["| 实现 | 分组 | 传输 | 协议与语义口径 |", "|---|---|---|---|"]
     for impl in manifest["impls"]:
         tr, note = IMPL_META.get(impl, ("—", "—"))
-        lines.append(f"| `{impl}` | {tr} | {note} |")
+        lines.append(f"| `{impl}` | {IMPL_GROUP.get(impl, '—')} | {tr} | {note} |")
     lines.append("")
+    lines += comparison_lines(IMPL_GROUP, manifest["impls"], records)
     if code_metrics is not None:
         lines += ["## S12 接入代码量（SLOC）", "", format_code_metrics_md(code_metrics), ""]
     groups: dict[tuple, dict[str, list[dict]]] = {}
@@ -546,13 +552,13 @@ def write_summary(out: Path, code_metrics: dict | None = None) -> None:
         lines += [f"## {spec.get('title', name)}", ""]
         telemetry = spec["kind"] == "telemetry"
         if telemetry:
-            lines += ["| size B | rate Hz | impl | 丢失 % | 接收速率 /s | 单向 p50 µs | p99 µs | "
+            lines += ["| size B | rate Hz | impl | 分组 | 丢失 % | 接收速率 /s | 单向 p50 µs | p99 µs | "
                       "p99.9 µs | 发端背压次数 | 发端 CPU µs/条 | 收端 CPU µs/条 |",
-                      "|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+                      "|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
         else:
-            lines += ["| size B | window | impl | RTT p50 µs | p99 µs | p99.9 µs | ops/s | "
+            lines += ["| size B | window | impl | 分组 | RTT p50 µs | p99 µs | p99.9 µs | ops/s | "
                       "实际在途 | client CPU µs/op | server CPU µs/op | p50 / floor |",
-                      "|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+                      "|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
         for key in sorted(keys, key=lambda k: (k[1], k[2], k[3] or 10**9)):
             per_impl = groups[key]
             floor = med([r["client"]["lat_us"]["p50"] for r in per_impl.get(FLOOR, [])
@@ -562,8 +568,9 @@ def write_summary(out: Path, code_metrics: dict | None = None) -> None:
                 bad = len(per_impl.get(impl, [])) - len(runs) + sum(
                     1 for r in runs if not (r["client"].get("ok") and r["server"].get("ok")))
                 mark = f" ⚠{bad}" if bad else ""
+                label = f"{impl}{mark} | {IMPL_GROUP.get(impl, '—')}"
                 if not runs:
-                    lines.append(f"| {key[1]} | {key[3] if telemetry else key[2]} | {impl}{mark} |"
+                    lines.append(f"| {key[1]} | {key[3] if telemetry else key[2]} | {label} |"
                                  + " — |" * 8)
                     continue
                 cl = [r["client"] for r in runs]
@@ -571,7 +578,7 @@ def write_summary(out: Path, code_metrics: dict | None = None) -> None:
                 if telemetry:
                     lost = med([100.0 * c["lost"] / c["expected"] for c in cl])
                     lines.append(
-                        f"| {key[1]} | {key[3] or 'max'} | {impl}{mark} | {fmt(lost, 2)} | "
+                        f"| {key[1]} | {key[3] or 'max'} | {label} | {fmt(lost, 2)} | "
                         f"{fmt(med([c['recv_rate'] for c in cl]), 0)} | {fmt(lat('p50'))} | "
                         f"{fmt(lat('p99'))} | {fmt(lat('p999'))} | "
                         f"{fmt(med([r['server']['would_block'] for r in runs]), 0)} | "
@@ -580,7 +587,7 @@ def write_summary(out: Path, code_metrics: dict | None = None) -> None:
                 else:
                     p50 = lat("p50")
                     lines.append(
-                        f"| {key[1]} | {key[2]} | {impl}{mark} | {fmt(p50)} | {fmt(lat('p99'))} | "
+                        f"| {key[1]} | {key[2]} | {label} | {fmt(p50)} | {fmt(lat('p99'))} | "
                         f"{fmt(lat('p999'))} | {fmt(med([c['ops_per_s'] for c in cl]), 0)} | "
                         f"{fmt(med([c['max_inflight'] for c in cl]), 0)} | "
                         f"{fmt(med([c['cpu_us_per_op'] for c in cl]), 2)} | "
@@ -625,6 +632,7 @@ def main() -> int:
     b = sub.add_parser("build", help="configure + build host executables")
     b.add_argument("--build", type=Path, default=DEFAULT_BUILD)
     b.add_argument("--wirelink", help="Wirelink source tree (default deps/wirelink or ../wirelink)")
+    b.add_argument("--wlc", help="WLC executable matching the Wirelink source tree")
     b.set_defaults(fn=cmd_build)
     r = sub.add_parser("run", help="run scenarios and write results/<run-id>/")
     r.add_argument("--build", type=Path, default=DEFAULT_BUILD)

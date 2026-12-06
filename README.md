@@ -13,7 +13,15 @@ Wirelink 与同类通信库在常见应用场景下的**横向**性能对比。�
 - harness 负责：在途窗口、payload 生成与逐字节校验、计时、百分位、CPU 统计、JSON 报告；
 - 每个库只写 `submit / poll / publish` 三个回调和自己的传输初始化（每侧约 60–100 行）。
 
-以后要加同一管道模式，只需给某个库换一个传输初始化，测量代码不变。
+x86 和 USB 报告按**基准所用的协议会话**分为无状态和有会话两组，不按底层是否使用 TCP 分类。例如，eRPC 使用 TCP，但 RPC 层不管理对端会话。对比会话开销时，优先看同一传输、同一负载的一对实现：
+
+| 传输 | 无状态 | 有会话 |
+| --- | --- | --- |
+| x86 UDP | `wirelink` / `libcsp` | `wirelink_session` / `libcsp_rdp` |
+| FRDM-MCXN947 / ESP32-S3 USB Bulk | `wirelink_usb_bulk` | `wirelink_usb_bulk_session` |
+| FRDM-MCXN947 / ESP32-S3 USB CDC-ACM | `libcsp_cdc` | `libcsp_rdp_cdc` |
+
+Wirelink 的会话租约为 500 ms；libcsp RDP 使用持久连接，关闭延迟 ACK，协议窗口在 x86 上为 24、USB 上为 8。RPC 和 Echo 在建连后开始计时；遥测先启动订阅端，发布端建连后才发送第 0 条。USB 混流的 Add 和 Sample 走两条 RDP 连接。x86 的 `zenoh_pico`、`zmq` 同属有会话组，使用 TCP，适合跨栈对照。
 
 S12 **接入代码量（SLOC）**可直接从源码统计，无需构建或连接板卡：
 
@@ -29,7 +37,8 @@ python3 tools/wlb_usb.py codeloc --board mcxn947      # USB；默认 esp32s3
 
 | 组 | 传输 | 已实现 | 场景 |
 | --- | --- | --- | --- |
-| x86 Linux 本机 | 各库惯用 loopback | `raw_udp`（UDP 下限）、`nanopb`（UDP + 8 B 信封）、`wirelink`（UDP + 生成节点）、`libcsp`（UDP + CSP CRC32）、`zenoh_pico`（TCP peer）、`erpc`（TCP + CRC16）、`zmq`（TCP + nanopb） | S1–S4、S12 |
+| x86 Linux 本机 | 各库惯用 loopback | `raw_udp`（UDP 下限）、`nanopb`（UDP + 8 B 信封）、`wirelink`（UDP + 生成节点）、`libcsp`（UDP + CSP CRC32）、`zenoh_pico`（TCP peer）、`erpc`（TCP + CRC16）、`zmq`（TCP + nanopb）、`wirelink_session`、`libcsp_rdp` | S1–S4、S12 |
+| FRDM-MCXN947 / ESP32-S3 单板 | 原生 USB ↔ Linux | Bulk：raw、nanopb、Wirelink（无状态 / 会话）；CDC：raw、nanopb、libcsp（无连接 / RDP）、eRPC | S1–S4、S6、S10、S12 |
 | ESP32-S3 双板 | UART1（921600 / 3M baud） | `empty`（基线）、`raw_uart`（UART IRQ 下限）、`nanopb_cobs`、`libcsp`、`erpc`、`wirelink_irq`、`wirelink_dma` | S1–S4、S6、S8、S10、S12（Zephyr `main` + PR #127119/#127125） |
 
 > [!NOTE]
@@ -39,7 +48,8 @@ python3 tools/wlb_usb.py codeloc --board mcxn947      # USB；默认 esp32s3
 
 ```sh
 python3 tools/wlb.py fetch          # 按 manifest/west.yml 的固定 revision 拉 deps/*，并构建 WLC
-python3 tools/wlb.py build          # 默认用 deps/wirelink，否则 ../wirelink；--wirelink PATH 可覆盖
+# 会话目标需要支持 lease_ms 的 WLC 及配套的 Wirelink 运行时
+python3 tools/wlb.py build --wirelink ../wirelink --wlc ../wlc/target/release/wlc
 python3 tools/wlb.py run --quick --repeat 1     # 冒烟
 python3 tools/wlb.py run                        # 完整 S1–S4，每 case 3 次
 python3 tools/wlb.py run --scenarios s1,s3 --impls raw_udp,wirelink
@@ -129,4 +139,4 @@ results/               运行结果（不入库）
 1. 在 `manifest/west.yml` 固定其 revision（`path: deps/<lib>`）；
 2. 在 `schema/` 下写同语义的 IDL；
 3. 新建 `impls/<lib>/{server.c,client.c,CMakeLists.txt}`，用 `wlb_executable()` 生成 `<lib>_server` / `<lib>_client`；
-4. 在根 `CMakeLists.txt` `add_subdirectory`，在 `tools/wlb.py` 的 `IMPLS` 中登记。
+4. 在根 `CMakeLists.txt` `add_subdirectory`，在 `tools/wlb_groups.py` 的 `X86_GROUP` 和 `tools/wlb.py` 的 `IMPL_META` 中登记分组和传输语义。
