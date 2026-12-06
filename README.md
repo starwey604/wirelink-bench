@@ -21,7 +21,7 @@ x86 和 USB 报告按**基准所用的协议会话**分为无状态和有会话�
 | FRDM-MCXN947 / ESP32-S3 USB Bulk | `wirelink_usb_bulk` | `wirelink_usb_bulk_session` |
 | FRDM-MCXN947 / ESP32-S3 USB CDC-ACM | `libcsp_cdc` | `libcsp_rdp_cdc` |
 
-Wirelink 的会话租约为 500 ms；libcsp RDP 使用持久连接，关闭延迟 ACK，协议窗口在 x86 上为 24、USB 上为 8。RPC 和 Echo 在建连后开始计时；遥测先启动订阅端，发布端建连后才发送第 0 条。USB 混流的 Add 和 Sample 走两条 RDP 连接。x86 的 `zenoh_pico`、`zmq` 同属有会话组，使用 TCP，适合跨栈对照。
+Wirelink 的会话租约为 500 ms；libcsp RDP 使用持久连接，关闭延迟 ACK，协议窗口在 x86 上为 24、USB 上为 8。RPC 和 Echo 在建连后开始计时；遥测先启动订阅端，发布端建连后才发送第 0 条。USB 混流的 Add 和 Sample 共用同一条会话 / RDP 连接。x86 的 `zenoh_pico`、`zmq` 同属有会话组，使用 TCP，适合跨栈对照。
 
 S12 **接入代码量（SLOC）**可直接从源码统计，无需构建或连接板卡：
 

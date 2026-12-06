@@ -35,22 +35,15 @@ static int submit(void *ctx, const wlb_call_t *call) {
   return WLB_SUBMIT_OK;
 }
 
-static bool receive_samples(csp_conn_t *conn, uint32_t wait) {
+static bool receive_packets(rdp_client_t *client, uint32_t wait) {
+  csp_conn_t *conn = client->kind == WLB_TELEMETRY ? client->sample : client->rpc;
   csp_packet_t *pkt = csp_read(conn, wait);
   const bool received = pkt != NULL;
   for (; pkt; pkt = csp_read(conn, 0)) {
-    if (pkt->length >= 12)
+    /* Mixed Add replies are 8 bytes; even an empty Sample has a 12-byte header. */
+    if ((client->kind == WLB_MIXED || client->kind == WLB_TELEMETRY) && pkt->length >= 12) {
       wlb_on_sample(get_le32(pkt->data), get_le64(pkt->data + 4), pkt->data + 12, pkt->length - 12U);
-    csp_buffer_free(pkt);
-  }
-  return received;
-}
-
-static bool receive_replies(rdp_client_t *client, uint32_t wait) {
-  csp_packet_t *pkt = csp_read(client->rpc, wait);
-  const bool received = pkt != NULL;
-  for (; pkt; pkt = csp_read(client->rpc, 0)) {
-    if (pkt->length >= 4) {
+    } else if (client->kind != WLB_TELEMETRY && pkt->length >= 4) {
       uint32_t seq = get_le32(pkt->data);
       int slot = wlb_slot_of(seq);
       if (slot >= 0) {
@@ -72,21 +65,18 @@ static int client_poll(void *ctx, int timeout_ms) {
   rdp_client_t *client = ctx;
   if (client->kind == WLB_TELEMETRY) {
     if (!client->sample) client->sample = csp_accept(&client->listener, timeout_ms);
-    if (client->sample) receive_samples(client->sample, timeout_ms);
+    if (client->sample) receive_packets(client, timeout_ms);
   } else if (client->kind == WLB_MIXED) {
-    /* RDP rounds positive read timeouts up to conn_timeout. Check both
-     * queues each pass so waiting for Add never prevents Sample ACKs. */
+    /* RDP rounds positive read timeouts up to conn_timeout. */
     const uint64_t deadline = wlb_now_ns() + (timeout_ms > 0 ? (uint64_t)timeout_ms * 1000000 : 0);
-    for (;;) {
-      const bool samples = receive_samples(client->sample, 0);
-      if (receive_replies(client, 0) || samples) break;
+    while (!receive_packets(client, 0)) {
       const uint64_t now = wlb_now_ns();
       if (now >= deadline) break;
       const uint64_t remaining_us = (deadline - now + 999) / 1000;
       usleep(remaining_us < 100 ? remaining_us : 100);
     }
   } else if (client->outstanding) {
-    receive_replies(client, timeout_ms);
+    receive_packets(client, timeout_ms);
   } else if (timeout_ms > 0) {
     usleep(1000);
   }
@@ -105,12 +95,8 @@ static int run_rdp_client(const wlb_args_t *args, uint32_t opts) {
     uint8_t port = args->kind == WLB_ECHO ? WLB_CSP_PORT_ECHO : WLB_CSP_PORT_ADD;
     client.rpc = csp_connect(CSP_PRIO_NORM, WLB_CSP_SERVER_ADDR, port, 2000, opts);
     if (!client.rpc) return 1;
-    if (args->kind == WLB_MIXED)
-      client.sample = csp_connect(CSP_PRIO_NORM, WLB_CSP_SERVER_ADDR, WLB_CSP_PORT_SAMPLE, 2000, opts);
-    if (args->kind != WLB_MIXED || client.sample) {
-      const wlb_client_ops_t ops = {submit, client_poll};
-      status = wlb_run_client(args, &ops, &client);
-    }
+    const wlb_client_ops_t ops = {submit, client_poll};
+    status = wlb_run_client(args, &ops, &client);
   }
   csp_close(client.sample);
   csp_close(client.rpc);

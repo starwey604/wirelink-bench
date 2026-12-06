@@ -202,7 +202,7 @@ static void csp_init_once(void) {
   csp_conf.dedup = CSP_DEDUP_OFF;
   csp_init();
 #ifdef CONFIG_WLB_FW_IMPL_LIBCSP_RDP_CDC
-  csp_rdp_set_opt(8, 10000, 3000, 0, 100, 2);
+  csp_rdp_set_opt(8, 5000, 1000, 0, 100, 2);
 #endif
 
   memset(&g_kiss_data, 0, sizeof(g_kiss_data));
@@ -359,6 +359,14 @@ static int csp_publish(uint32_t seq, uint64_t t_ns, const uint8_t *data, size_t 
     ++g_tx_busy;
     return WLB_SUBMIT_WOULD_BLOCK;
   }
+#ifdef CONFIG_WLB_FW_IMPL_LIBCSP_RDP_CDC
+  if (g_mixed && !g_rpc_conn) return WLB_SUBMIT_ERROR;
+  /* Leave buffers for RPC replies and RDP transmit clones. */
+  if (csp_buffer_remaining() < 8) {
+    ++g_tx_busy;
+    return WLB_SUBMIT_WOULD_BLOCK;
+  }
+#endif
   csp_packet_t *pkt = csp_buffer_get(0);
   if (pkt == NULL) {
     ++g_tx_busy;
@@ -369,7 +377,7 @@ static int csp_publish(uint32_t seq, uint64_t t_ns, const uint8_t *data, size_t 
   if (length > 0U) memcpy(pkt->data + 12, data, length);
   pkt->length = (uint16_t)(12U + length);
 #ifdef CONFIG_WLB_FW_IMPL_LIBCSP_RDP_CDC
-  csp_send(g_sample_conn, pkt);
+  csp_send(g_mixed ? g_rpc_conn : g_sample_conn, pkt);
 #else
   csp_sendto(CSP_PRIO_NORM, WLB_CSP_CLIENT_ADDR, WLB_CSP_PORT_SAMPLE, WLB_CSP_PORT_SAMPLE,
              CSP_O_NONE, pkt);
@@ -379,14 +387,11 @@ static int csp_publish(uint32_t seq, uint64_t t_ns, const uint8_t *data, size_t 
 
 #ifdef CONFIG_WLB_FW_IMPL_LIBCSP_RDP_CDC
 static int serve_rdp(int timeout_ms) {
-  /* In mixed mode the host opens both streams before starting Add calls.
-   * Accept both before serving Add #0, which starts the publication clock. */
-  if (!g_rpc_conn || (g_mixed && !g_sample_conn)) {
+  if (!g_rpc_conn) {
     csp_conn_t *conn = csp_accept(&g_sock, timeout_ms);
     if (!conn) return 0;
     const int port = csp_conn_dport(conn);
-    if (port == WLB_CSP_PORT_SAMPLE && g_mixed && !g_sample_conn) g_sample_conn = conn;
-    else if ((port == WLB_CSP_PORT_ADD || port == WLB_CSP_PORT_ECHO) && !g_rpc_conn) g_rpc_conn = conn;
+    if (port == WLB_CSP_PORT_ADD || port == WLB_CSP_PORT_ECHO) g_rpc_conn = conn;
     else csp_close(conn);
     return 0;
   }
