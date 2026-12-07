@@ -40,6 +40,7 @@ static csp_kiss_interface_data_t g_kiss_data;
 static csp_socket_t g_sock;
 static bool g_sock_open;
 #ifdef WLB_CSP_RDP
+#include "../../deps/libcsp/src/csp_conn.h"
 static csp_conn_t *g_rpc_conn, *g_sample_conn;
 #if defined(CONFIG_WLB_FW_ROLE_SERVER)
 #include "csp_rdp_server.h"
@@ -361,6 +362,16 @@ static void csp_close_fw(void) {
     g_sock_open = false;
   }
   g_uart = NULL;
+#ifdef WLB_CSP_RDP
+  /* Offline now: a missing peer RST must not leave RDP clones for the next case. */
+  k_sched_lock();
+  size_t count;
+  const csp_conn_t *conns = csp_conn_get_array(&count);
+  for (size_t i = 0; i < count; ++i) {
+    csp_conn_close((csp_conn_t *)(uintptr_t)&conns[i], CSP_RDP_CLOSED_BY_ALL);
+  }
+  k_sched_unlock();
+#endif
 }
 
 #if defined(CONFIG_WLB_FW_ROLE_SERVER)
