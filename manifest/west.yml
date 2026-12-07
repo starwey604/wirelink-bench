@@ -39,12 +39,12 @@ manifest:
     - name: wirelink
       remote: github
       repo-path: starwey604/wirelink
-      revision: 6636b089dacdcf8e4064af544f856950b69924ad
+      revision: d5ae326b2591ac1290119e4ac199c58a2da08f38
       path: deps/wirelink
     - name: wlc
       remote: github
       repo-path: starwey604/wlc
-      revision: d7b25e4df3c4c8964e0c99992902a41cf0158eeb # = wirelink setup-wlc pin
+      revision: 123c467ca35824e75e43f3c85289ce649ea55a78 # = wirelink setup-wlc pin
       path: deps/wlc
     - name: nanopb-host
       remote: github
