@@ -10,11 +10,11 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from wlb_groups import USB_GROUP, X86_GROUP
+from wlb_groups import UART_GROUP, USB_GROUP, X86_GROUP
 
 ROOT = Path(__file__).resolve().parent.parent
 SUITES = {
-    "uart": ("raw_uart", "nanopb_cobs", "libcsp", "erpc", "wirelink_irq", "wirelink_dma"),
+    "uart": tuple(UART_GROUP),
     "usb": tuple(USB_GROUP),
     "x86": tuple(X86_GROUP),
 }
@@ -25,9 +25,10 @@ COLUMNS = {"uart": (MCU, IDL, CONF, BUILD), "usb": (MCU, BOOT, HOST, TRANSPORT, 
            "x86": (PAIR, HEADERS, IDL, BUILD)}
 FW = "CONFIG_WLB_FW_"
 SELECTORS = {FW + s for s in ("ROLE_SERVER", "IMPL_WIRELINK_DMA", "IMPL_WIRELINK_USB_BULK",
+                              "IMPL_WIRELINK_DMA_SESSION", "IMPL_WIRELINK_IRQ_SESSION", "IMPL_LIBCSP_RDP",
                               "IMPL_WIRELINK_USB_BULK_SESSION", "IMPL_LIBCSP_RDP_CDC", "WIRELINK_USB_DEVICE",
                               "IMPL_EMPTY_USB", "USB_CDC", "TRANSPORT_USB", "IMPL_EMPTY", "USB_BULK")}
-SELECTORS.add("WLB_WIRELINK_SESSION")
+SELECTORS.update(("WLB_WIRELINK_SESSION", "WLB_CSP_RDP"))
 ENVELOPE = "impls/common/envelope.h"
 
 # Match literals before comments; keep physical newlines so both roles use the same line IDs.
@@ -302,7 +303,8 @@ def firmware_files(suite, impl, board, add):
     env.update({FW + "IMPL_" + name.upper(): name == impl for name in SUITES["uart"] + SUITES["usb"]})
     wirelink_bulk = impl in ("wirelink_usb_bulk", "wirelink_usb_bulk_session")
     env.update({FW + "WIRELINK_USB_DEVICE": wirelink_bulk,
-                "WLB_WIRELINK_SESSION": impl == "wirelink_usb_bulk_session",
+                "WLB_WIRELINK_SESSION": impl.endswith("_session"),
+                "WLB_CSP_RDP": impl in ("libcsp_rdp", "libcsp_rdp_cdc"),
                 "CONFIG_CPP": impl.startswith("erpc"), FW + "USB_CDC": cdc,
                 FW + "TRANSPORT_USB": usb, FW + "USB_BULK": usb and not cdc})
     envs = [{**env, FW + "ROLE_SERVER": role} for role in ([True] if usb else [True, False])]
@@ -312,6 +314,7 @@ def firmware_files(suite, impl, board, add):
 
     stem = {"raw_cdc": "raw_uart", "nanopb_cdc": "nanopb_cobs", "erpc_cdc": "erpc",
             "wirelink_usb_bulk_session": "wirelink_usb_bulk", "libcsp_rdp_cdc": "libcsp",
+            "libcsp_rdp": "libcsp", "wirelink_irq_session": "wirelink", "wirelink_dma_session": "wirelink",
             "libcsp_cdc": "libcsp", "wirelink_irq": "wirelink", "wirelink_dma": "wirelink"}.get(impl, impl)
     filename = f"impl_{stem}." + ("cpp" if stem == "erpc" else "c")
     add(MCU, "firmware/src/" + filename, firmware_sloc)
@@ -319,7 +322,7 @@ def firmware_files(suite, impl, board, add):
         add(MCU, ENVELOPE, firmware_sloc)
     if stem == "libcsp":
         add(MCU, "impls/common/csp_bench.h")
-    if impl == "libcsp_rdp_cdc":
+    if impl in ("libcsp_rdp", "libcsp_rdp_cdc"):
         add(MCU, "impls/common/csp_rdp_server.h")
     if stem == "erpc":
         add(MCU, "firmware/erpc_config/erpc_config.h", firmware_sloc)
@@ -359,9 +362,9 @@ def firmware_files(suite, impl, board, add):
         if wirelink_bulk:
             add(USB_BUILD, "firmware/overlays/wirelink_usb_bulk.overlay")
         add(USB_BUILD, "impls/usb/CMakeLists.txt", lambda p: host_cmake(p, "usb_" + client))
-    elif impl == "wirelink_irq":
+    elif impl in ("wirelink_irq", "wirelink_irq_session"):
         add(CONF, "firmware/overlays/uart_irq.overlay")
-    elif impl == "wirelink_dma":
+    elif impl in ("wirelink_dma", "wirelink_dma_session"):
         add(CONF, "firmware/overlays/uart_dma.overlay")
     add(USB_BUILD if usb else BUILD, "firmware/CMakeLists.txt", lambda p: firmware_cmake(p, envs))
     return note
@@ -406,14 +409,14 @@ def format_code_metrics_md(data: dict) -> str:
         return "\n\n".join(f"### {s['suite'].upper()}\n\n{format_code_metrics_md(s)}" for s in data["suites"])
     columns = COLUMNS[suite]
     notes = "文件明细 / 备注" if suite == "uart" else "备注"
-    groups = {"usb": USB_GROUP, "x86": X86_GROUP}.get(suite)
-    labels = ("实现", "分组") if groups else ("实现",)
+    groups = {"uart": UART_GROUP, "usb": USB_GROUP, "x86": X86_GROUP}[suite]
+    labels = ("实现", "分组")
     lines = ["| " + " | ".join((*labels, *columns, "总计 (SLOC)", notes)) + " |",
              "|" + "---|" * len(labels) + "---:|" * (len(columns) + 1) + "---|"]
     for row in data["rows"]:
         values = " | ".join(str(row["counts"][c]) for c in columns)
-        group = f" {groups.get(row['impl'], '—')} |" if groups else ""
-        lines.append(f"| `{row['impl']}` |{group} {values} | {row['total']} | {row['note']} |")
+        group = groups.get(row["impl"], "—")
+        lines.append(f"| `{row['impl']}` | {group} | {values} | {row['total']} | {row['note']} |")
     scope = {"uart": "双板按 server/client 有效行的并集计数。",
              "usb": f"MCU 只计 server，使用 `{data.get('board')}` overlay；"
                     "非 Wirelink 实现只计仓内 USB 启动胶水，不计 Zephyr 外部 `sample_usbd` 样板。",

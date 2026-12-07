@@ -3,7 +3,7 @@
 """wirelink-bench ESP32-S3 dual-board UART orchestrator.
 
 Commands:
-  build      Build the empty baseline and all six UART implementations
+  build      Build the empty baseline and all nine UART implementations
   footprint  Measure static Flash/RAM (S10) from built ELFs and check heap usage
   codeloc    Measure handwritten integration SLOC (S12)
   flash      Flash one implementation onto --server-port and --client-port
@@ -28,6 +28,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from wlb_code_metrics import add_codeloc_parser, collect_code_metrics, format_code_metrics_md
+from wlb_groups import UART_GROUP as IMPL_GROUP, comparison_lines
 
 ROOT = Path(__file__).resolve().parent.parent
 FW_DIR = ROOT / "firmware"
@@ -38,8 +39,9 @@ SDK_DIR = Path("/home/ww/zephyr-sdk-1.0.1")
 TOOL_PREFIX = SDK_DIR / "gnu" / "xtensa-espressif_esp32s3_zephyr-elf" / "bin" / "xtensa-espressif_esp32s3_zephyr-elf-"
 BOARD = "esp32s3_devkitc/esp32s3/procpu"
 
-ALL_IMPLS = ["empty", "raw_uart", "nanopb_cobs", "libcsp", "erpc", "wirelink_irq", "wirelink_dma"]
-BENCH_IMPLS = ["raw_uart", "nanopb_cobs", "libcsp", "erpc", "wirelink_irq", "wirelink_dma"]
+BENCH_IMPLS = list(IMPL_GROUP)
+ALL_IMPLS = ["empty", *BENCH_IMPLS]
+NO_FAULT_IMPLS = {"libcsp_rdp"}
 FAULTS = {"flip", "drop", "insert"}
 FLOOR = "raw_uart"
 IMPL_META = {
@@ -50,6 +52,9 @@ IMPL_META = {
     "erpc": ("UART IRQ", "eRPC 1.14 IDL / FramedTransport+CRC16 / UART IRQ"),
     "wirelink_irq": ("UART IRQ", "schema节点 / COBS+CRC16 / uart_irq"),
     "wirelink_dma": ("UART DMA", "schema节点 / COBS+CRC16 / uart_dma"),
+    "wirelink_irq_session": ("UART IRQ", "schema 节点 / 500 ms 租约 / COBS+CRC16"),
+    "wirelink_dma_session": ("UART DMA", "schema 节点 / 500 ms 租约 / COBS+CRC16"),
+    "libcsp_rdp": ("UART IRQ", "KISS+CRC32 / 持久 RDP 连接，窗口 8，关闭延迟 ACK"),
 }
 
 
@@ -136,9 +141,9 @@ def cmd_build(args: argparse.Namespace) -> int:
             raise SystemExit(f"invalid target: {impl}_{role}")
         bdir = args.build / f"{impl}_{role}"
         dtc_files = ["boards/esp32s3_devkitc_esp32s3_procpu.overlay"]
-        if impl == "wirelink_irq":
+        if impl in ("wirelink_irq", "wirelink_irq_session"):
             dtc_files.append("overlays/uart_irq.overlay")
-        elif impl == "wirelink_dma":
+        elif impl in ("wirelink_dma", "wirelink_dma_session"):
             dtc_files.append("overlays/uart_dma.overlay")
         cmd = [
             str(WEST_BIN), "build",
@@ -251,15 +256,16 @@ def collect_footprint(build_root: Path, impls: list[str] | None = None) -> dict:
 
 def format_footprint_md(entries: dict[str, dict]) -> str:
     lines = [
-        "| 目标 | Flash/ROM (B) | Δ ROM (B) | 静态 RAM (B) | Δ RAM (B) | `.text` | `.iram0.text` | `.dram0.bss` | 堆符号 |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---|",
+        "| 目标 | 分组 | Flash/ROM (B) | Δ ROM (B) | 静态 RAM (B) | Δ RAM (B) | `.text` | `.iram0.text` | `.dram0.bss` | 堆符号 |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     for name, e in entries.items():
+        impl = name.rsplit("_", 1)[0]
         d_rom = f"{e['rom_delta']:+d}" if "rom_delta" in e else "—"
         d_ram = f"{e['ram_delta']:+d}" if "ram_delta" in e else "—"
         heap = ",".join(e["heap_symbols"]) if e["heap_symbols"] else "0（零堆）"
         lines.append(
-            f"| `{name}` | {e['rom_bytes']:,} | {d_rom} | {e['ram_bytes']:,} | {d_ram} | "
+            f"| `{name}` | {IMPL_GROUP.get(impl, '基线')} | {e['rom_bytes']:,} | {d_rom} | {e['ram_bytes']:,} | {d_ram} | "
             f"{e['flash_text']:,} | {e['iram_text']:,} | {e['dram_bss']:,} | {heap} |"
         )
     if entries and all("icache_bytes" in e for e in entries.values()):
@@ -433,6 +439,12 @@ def expand_cases(cfg: dict, bauds_override: list[int] | None, only: set[str] | N
     return cases
 
 
+def cases_for_impl(impl: str, cases: list[dict]) -> list[dict]:
+    if impl in NO_FAULT_IMPLS:
+        return [c for c in cases if c["kind"] not in FAULTS]
+    return cases
+
+
 def set_baud(server_ser, client_ser, baud: int) -> None:
     cmd = f"BAUD {baud}\n".encode()
     server_ser.reset_input_buffer()
@@ -554,11 +566,18 @@ def write_summary(run_dir: Path, manifest: dict, records: list[dict], footprint:
     impls = manifest["impls"]
     lines += [
         "## 实现口径说明\n",
-        "| 实现 | 传输层 | 说明 |",
-        "|---|---|---|",
-        *[f"| `{im}` | {IMPL_META[im][0]} | {IMPL_META[im][1]} |" for im in impls],
+        "| 实现 | 分组 | 传输层 | 说明 |",
+        "|---|---|---|---|",
+        *[f"| `{im}` | {IMPL_GROUP[im]} | {IMPL_META[im][0]} | {IMPL_META[im][1]} |" for im in impls],
         "",
     ]
+
+    lines += comparison_lines(IMPL_GROUP, impls,
+                              (r for r in records if case_passed(r["case"], r["server"], r["client"])))
+    if "libcsp_rdp" in impls and any(r["case"]["kind"] in FAULTS for r in records):
+        lines += ["S8 以 200 Hz 发送不重传的帧，在固定的 `total/rate + 750 ms` 窗口内观察帧重同步与租约存活。"
+                  "KISS+CRC32 的恢复由 `libcsp` 测量；在 $10^{-3}$ BER 下，`libcsp_rdp` 的阻塞式 ARQ "
+                  "窗口会停顿至超出观测期，因此不参加 S8。", ""]
 
     bauds = sorted({rec["case"]["baud"] for rec in records})
     sids = []
@@ -578,8 +597,8 @@ def write_summary(run_dir: Path, manifest: dict, records: list[dict], footprint:
             combos = sorted({(r["case"]["size"], r["case"]["window"], r["case"]["rate_hz"]) for r in sub})
             if kind in FAULTS:
                 lines += [
-                    "| 实现 | 注入事件 / 暴露字节 | 有效交付 / 发送 | 错误交付 / 重复 / 乱序 | 恢复间距 p50 (ms) | RX 中断最长 (ms) | 未恢复事件 / 观测截止 / 读超时 |",
-                    "|---|---:|---:|---:|---:|---:|---:|",
+                    "| 实现 | 分组 | 注入事件 / 暴露字节 | 有效交付 / 发送 | 错误交付 / 重复 / 乱序 | 恢复间距 p50 (ms) | RX 中断最长 (ms) | 未恢复事件 / 观测截止 / 读超时 |",
+                    "|---|---|---:|---:|---:|---:|---:|---:|",
                 ]
                 for im in impls:
                     group = [r for r in sub if r["impl"] == im]
@@ -598,14 +617,14 @@ def write_summary(run_dir: Path, manifest: dict, records: list[dict], footprint:
                     deadlines = sum(r["client"]["receive_deadline"] for r in group)
                     read_timeouts = (str(sum(r["client"]["read_timeouts"] for r in group))
                                      if all("read_timeouts" in r["client"] for r in group) else "—")
-                    lines.append(f"| `{im}` | {injected} / {exposed} | {sum(m['valid'] for m in metrics)} / {sent} | "
+                    lines.append(f"| `{im}` | {IMPL_GROUP[im]} | {injected} / {exposed} | {sum(m['valid'] for m in metrics)} / {sent} | "
                                  f"{false_accept} / {dup} / {ooo} | {median} | {longest} | {sum(m['censored'] for m in metrics)} / {deadlines} / {read_timeouts} |")
                 lines.append("")
                 continue
             if kind == "mixed":
                 lines += [
-                    "| 实现 | 背景目标 / 实发 (Hz) | Add RTT p50 / p99 / max (µs) | 相对空载 (×) | 未发时隙 / 在途丢失 | RPC 失败 / 超时 |",
-                    "|---|---:|---:|---:|---:|---:|",
+                    "| 实现 | 分组 | 背景目标 / 实发 (Hz) | Add RTT p50 / p99 / max (µs) | 相对空载 (×) | 未发时隙 / 在途丢失 | RPC 失败 / 超时 |",
+                    "|---|---|---:|---:|---:|---:|---:|",
                 ]
                 for im in impls:
                     group = [r for r in sub if r["impl"] == im]
@@ -626,14 +645,14 @@ def write_summary(run_dir: Path, manifest: dict, records: list[dict], footprint:
                         failures = sum(r["client"]["failed"] for r in rows)
                         timeouts = sum(r["client"]["timeouts"] for r in rows)
                         loss = f"{lost}/{sent} ({lost / sent:.2%})" if sent else "—"
-                        lines.append(f"| `{im}` | {rate} / {actual:.1f} | {lat} | {' / '.join(ratios)} | "
+                        lines.append(f"| `{im}` | {IMPL_GROUP[im]} | {rate} / {actual:.1f} | {lat} | {' / '.join(ratios)} | "
                                      f"{missed} / {loss} | {failures} / {timeouts} |")
                 lines.append("")
                 continue
             if kind in ("rpc", "echo"):
                 lines += [
-                    "| 条件 | 实现 | 吞吐 (ops/s) | RTT p50/p99/max (µs) | Client CPU (µs/op) | Server CPU (µs/op) | 错误/阻塞 |",
-                    "|---|---|---:|---:|---:|---:|---|",
+                    "| 条件 | 实现 | 分组 | 吞吐 (ops/s) | RTT p50/p99/max (µs) | Client CPU (µs/op) | Server CPU (µs/op) | 错误/阻塞 |",
+                    "|---|---|---|---:|---:|---:|---:|---|",
                 ]
                 for sz, win, rate in combos:
                     cond = f"size={sz} B, win={win}"
@@ -654,13 +673,13 @@ def write_summary(run_dir: Path, manifest: dict, records: list[dict], footprint:
                         wb = int(med([c.get("would_block", 0) for c in clis]))
                         flag = "" if ok else " **FAIL**"
                         lines.append(
-                            f"| {cond} | `{im}` | {ops:,.1f} | {p50:.1f} / {p99:.1f} / {mx:.1f} | "
+                            f"| {cond} | `{im}` | {IMPL_GROUP[im]} | {ops:,.1f} | {p50:.1f} / {p99:.1f} / {mx:.1f} | "
                             f"{ccpu:.1f} | {scpu:.1f} | err={errs}, wb={wb}{flag} |"
                         )
             else:
                 lines += [
-                    "| 条件 | 实现 | 接收速率 (msg/s) | 丢包率 | 间隔 p50/p99/max (µs) | Pub CPU (µs/op) | Sub CPU (µs/op) | 状态 |",
-                    "|---|---|---:|---:|---:|---:|---:|---|",
+                    "| 条件 | 实现 | 分组 | 接收速率 (msg/s) | 丢包率 | 间隔 p50/p99/max (µs) | Pub CPU (µs/op) | Sub CPU (µs/op) | 状态 |",
+                    "|---|---|---|---:|---:|---:|---:|---:|---|",
                 ]
                 for sz, win, rate in combos:
                     cond = f"size={sz} B, {'满速' if rate == 0 else f'{rate} Hz'}"
@@ -681,7 +700,7 @@ def write_summary(run_dir: Path, manifest: dict, records: list[dict], footprint:
                         corrupt = sum(c.get("corrupt", 0) for c in clis)
                         io_err = sum(c.get("io_errors", 0) + s.get("io_errors", 0) for s, c in pairs)
                         lines.append(
-                            f"| {cond} | `{im}` | {rrate:,.1f} | {loss:.2f}% | {p50:.1f} / {p99:.1f} / {mx:.1f} | "
+                            f"| {cond} | `{im}` | {IMPL_GROUP[im]} | {rrate:,.1f} | {loss:.2f}% | {p50:.1f} / {p99:.1f} / {mx:.1f} | "
                             f"{pcpu:.1f} | {scpu:.1f} | {'OK' if ok else '**FAIL**'} (corrupt={corrupt}, io_err={io_err}) |"
                         )
             lines.append("")
@@ -697,8 +716,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     only = set(args.scenarios.split(",")) if args.scenarios else None
     sc_path = ROOT / "scenarios" / "esp32_uart.toml"
     cases = expand_cases(tomllib.loads(sc_path.read_text()), bauds, only, args.quick)
-    if not cases:
-        raise SystemExit("no cases selected")
+    matrix = [(im, cases_for_impl(im, cases)) for im in impls]
+    total = sum(len(selected) for _, selected in matrix) * args.repeat
+    if not total:
+        raise SystemExit("no applicable cases selected")
 
     run_id = dt.datetime.now().strftime("esp32-%Y%m%d-%H%M%S")
     run_dir = ROOT / "results" / run_id
@@ -728,11 +749,12 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     records: list[dict] = []
     raw_file = (run_dir / "raw.jsonl").open("w")
-    total = len(impls) * len(cases) * args.repeat
     idx = 0
     all_ok = True
     try:
-        for im in impls:
+        for im, selected in matrix:
+            if not selected:
+                continue
             if not args.no_flash:
                 flash_one(args.build, im, "server", args.server_port, rebuild=False)
                 flash_one(args.build, im, "client", args.client_port, rebuild=False)
@@ -741,7 +763,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             try:
                 active_baud = None
                 for rep in range(args.repeat):
-                    for case in cases:
+                    for case in selected:
                         idx += 1
                         if case["baud"] != active_baud:
                             set_baud(srv, cli, case["baud"])

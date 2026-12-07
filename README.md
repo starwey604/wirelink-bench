@@ -13,15 +13,17 @@ Wirelink 与同类通信库在常见应用场景下的**横向**性能对比。�
 - harness 负责：在途窗口、payload 生成与逐字节校验、计时、百分位、CPU 统计、JSON 报告；
 - 每个库只写 `submit / poll / publish` 三个回调和自己的传输初始化（每侧约 60–100 行）。
 
-x86 和 USB 报告按**基准所用的协议会话**分为无状态和有会话两组，不按底层是否使用 TCP 分类。例如，eRPC 使用 TCP，但 RPC 层不管理对端会话。对比会话开销时，优先看同一传输、同一负载的一对实现：
+x86、USB 和双板 UART 报告按**基准所用的协议会话**分为无状态和有会话两组，不按底层是否使用 TCP 分类。例如，eRPC 使用 TCP，但 RPC 层不管理对端会话。对比会话开销时，优先看同一传输、同一负载的一对实现：
 
 | 传输 | 无状态 | 有会话 |
 | --- | --- | --- |
 | x86 UDP | `wirelink` / `libcsp` | `wirelink_session` / `libcsp_rdp` |
+| ESP32-S3 双板 UART IRQ | `wirelink_irq` / `libcsp` | `wirelink_irq_session` / `libcsp_rdp` |
+| ESP32-S3 双板 UART DMA | `wirelink_dma` | `wirelink_dma_session` |
 | FRDM-MCXN947 / ESP32-S3 USB Bulk | `wirelink_usb_bulk` | `wirelink_usb_bulk_session` |
 | FRDM-MCXN947 / ESP32-S3 USB CDC-ACM | `libcsp_cdc` | `libcsp_rdp_cdc` |
 
-Wirelink 的会话租约为 500 ms；libcsp RDP 使用持久连接，关闭延迟 ACK，协议窗口在 x86 上为 24、USB 上为 8。RPC 和 Echo 在建连后开始计时；遥测先启动订阅端，发布端建连后才发送第 0 条。USB 混流的 Add 和 Sample 共用同一条会话 / RDP 连接。x86 的 `zenoh_pico`、`zmq` 同属有会话组，使用 TCP，适合跨栈对照。
+Wirelink 的会话租约为 500 ms；libcsp RDP 使用持久连接，关闭延迟 ACK，协议窗口在 x86 上为 24、USB 和 UART 上为 8。RPC 和 Echo 在建连后开始计时；遥测先启动订阅端，发布端建连后才发送第 0 条。USB 和 UART 混流的 Add 和 Sample 共用同一条会话 / RDP 连接。x86 的 `zenoh_pico`、`zmq` 同属有会话组，使用 TCP，适合跨栈对照。
 
 S12 **接入代码量（SLOC）**可直接从源码统计，无需构建或连接板卡：
 
@@ -39,7 +41,7 @@ python3 tools/wlb_usb.py codeloc --board mcxn947      # USB；默认 esp32s3
 | --- | --- | --- | --- |
 | x86 Linux 本机 | 各库惯用 loopback | `raw_udp`（UDP 下限）、`nanopb`（UDP + 8 B 信封）、`wirelink`（UDP + 生成节点）、`libcsp`（UDP + CSP CRC32）、`zenoh_pico`（TCP peer）、`erpc`（TCP + CRC16）、`zmq`（TCP + nanopb）、`wirelink_session`、`libcsp_rdp` | S1–S4、S12 |
 | FRDM-MCXN947 / ESP32-S3 单板 | 原生 USB ↔ Linux | Bulk：raw、nanopb、Wirelink（无状态 / 会话）；CDC：raw、nanopb、libcsp（无连接 / RDP）、eRPC | S1–S4、S6、S10、S12 |
-| ESP32-S3 双板 | UART1（921600 / 3M baud） | `empty`（基线）、`raw_uart`（UART IRQ 下限）、`nanopb_cobs`、`libcsp`、`erpc`、`wirelink_irq`、`wirelink_dma` | S1–S4、S6、S8、S10、S12（Zephyr `main` + PR #127119/#127125） |
+| ESP32-S3 双板 | UART1（921600 / 3M baud） | `empty`（S10 基线）；无状态：`raw_uart`（UART IRQ 下限）、`nanopb_cobs`、`libcsp`、`erpc`、`wirelink_irq`、`wirelink_dma`；有会话：`wirelink_irq_session`、`wirelink_dma_session`、`libcsp_rdp` | S1–S4、S6、S8、S10、S12（Zephyr `main` + PR #127119/#127125） |
 
 > [!NOTE]
 > `zenoh-pico` 暂仅保留主机端对比：1.10.2 版本的串口链路要求接入端主动响应 `zenohd` 路由器握手（`_Z_FLAG_SERIAL_ACK`），Zephyr `uart_zephyr.c` 未提供服务端应答逻辑且串口接收使用 `uart_poll_in` 忙等，同时其串口 MTU 固定为 1500 B，无法直接做双 MCU 对测。
@@ -98,7 +100,7 @@ git -C zephyr apply ../wirelink/adapters/zephyr/patches/esp32-uart-async-perf.pa
 - Server `GND` ↔ Client `GND`
 
 ```sh
-python3 tools/wlb_esp32.py build --wirelink ../wirelink
+python3 tools/wlb_esp32.py build --wirelink ../wirelink --wlc ../wlc/target/release/wlc
 python3 tools/wlb_esp32.py footprint
 python3 tools/wlb_esp32.py run --server-port /dev/ttyACM0 --client-port /dev/ttyACM1 --repeat 3
 ```
@@ -107,14 +109,17 @@ python3 tools/wlb_esp32.py run --server-port /dev/ttyACM0 --client-port /dev/tty
 
 用 `--scenarios s8` 单独测干扰恢复。发送端在各库完成封帧后，每 1250 或 125 个原始线上字节翻转一位、删除一字节或插入 `0xa7`；相当于每 $10^4$ 或 $10^3$ 个数据位一次事件。每轮先发 8 帧预热，最后 16 帧不注入。应用按序号、时间标签和完整载荷判定**错误交付**；被 CRC 拒收或失同步而丢失另计。恢复间距取发送端故障帧到下一个已证实交付的无故障帧；接收中断取接收端前后两次无故障交付的间隔。板间时钟无需同步。
 
+S8 以 200 Hz 发送不重传的数据流，在固定的 `total/rate + 750 ms` 窗口内观察帧重同步，以及 Wirelink 的 500 ms 租约能否保持。IRQ 和 DMA 的会话实现都参加翻转、删除、插入三种测试。KISS+CRC32 的分帧恢复由无连接的 `libcsp` 测量；`libcsp_rdp` 在 $10^{-3}$ BER 下会因阻塞式 ARQ 窗口停顿而超出观测期，因此只跳过 S8。
+
 `run` 使用已构建镜像，不在采集期间重编译；源代码或配置更改后先执行 `build`。
 
-这套板级配置在六个实现上使用同一个 UART1 RX FIFO 水位（21）和接收超时（2），TX 水位不变。支持 `batch_rx_frames` 的 Wirelink IRQ 适配器会合并未收完的长帧通知；旧版适配器仍可编译，使用原通知路径。要复现历史设置，请使用历史固件或把板级 overlay 中的 `rx-fifo-threshold` 和 `rx-timeout` 两项去掉后重建。
+这套板级配置在九个实现上使用同一个 UART1 RX FIFO 水位（21）和接收超时（2），TX 水位不变。支持 `batch_rx_frames` 的 Wirelink IRQ 适配器会合并未收完的长帧通知；旧版适配器仍可编译，使用原通知路径。要复现历史设置，请使用历史固件或把板级 overlay 中的 `rx-fifo-threshold` 和 `rx-timeout` 两项去掉后重建。
 
 若优先考虑 DMA 小包性能，且每块板能多留 16 KiB 片内 SRAM 给指令缓存，可在独立目录构建 32 KiB 配置。空镜像、所有协议栈及两个角色都用同一配置，S10 静态 ΔRAM 不含硬件的缓存预留。默认构建仍是 16 KiB，便于重现原基线。
 
 ```sh
-python3 tools/wlb_esp32.py build --build build/esp32s3-perf --extra-conf firmware/conf/icache32.conf
+python3 tools/wlb_esp32.py build --wirelink ../wirelink --wlc ../wlc/target/release/wlc \
+    --build build/esp32s3-perf --extra-conf firmware/conf/icache32.conf
 python3 tools/wlb_esp32.py run --build build/esp32s3-perf --server-port /dev/ttyACM0 --client-port /dev/ttyACM1 --repeat 3
 ```
 

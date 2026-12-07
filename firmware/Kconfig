@@ -44,6 +44,15 @@ config WLB_FW_IMPL_WIRELINK_IRQ
 config WLB_FW_IMPL_WIRELINK_DMA
 	bool "Wirelink (cobs_crc16 + wl_zephyr_uart_dma)"
 
+config WLB_FW_IMPL_WIRELINK_IRQ_SESSION
+	bool "Wirelink session (500 ms lease over UART IRQ)"
+
+config WLB_FW_IMPL_WIRELINK_DMA_SESSION
+	bool "Wirelink session (500 ms lease over UART DMA)"
+
+config WLB_FW_IMPL_LIBCSP_RDP
+	bool "libcsp RDP over KISS + CRC32 / UART IRQ"
+
 config WLB_FW_IMPL_RAW_USB_BULK
 	bool "Raw USB Vendor Bulk floor (8 B envelope)"
 	select WLB_FW_TRANSPORT_USB

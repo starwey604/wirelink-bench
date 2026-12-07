@@ -170,8 +170,31 @@ class CodeMetricsTest(unittest.TestCase):
                     for src in ("firmware/src/impl_wirelink_usb_bulk.c", "impls/usb/wirelink_bulk_client.cpp"):
                         self.assertGreater(b[src], a[src])
                     self.assertEqual(a["firmware/src/main.c"], b["firmware/src/main.c"])
-        self.assertEqual(metrics.SUITES["uart"], ("raw_uart", "nanopb_cobs", "libcsp", "erpc",
-                                                  "wirelink_irq", "wirelink_dma"))
+
+    def test_uart_session_breakdown(self):
+        self.assertEqual(metrics.SUITES["uart"], tuple(metrics.UART_GROUP))
+        data = metrics.collect_code_metrics("uart")
+        files = {row["impl"]: {f["path"]: f["sloc"] for f in row["files"]} for row in data["rows"]}
+        table = metrics.format_code_metrics_md(data)
+        self.assertIn("| 实现 | 分组 |", table)
+        for impl, group in metrics.UART_GROUP.items():
+            self.assertIn(f"| `{impl}` | {group} |", table)
+        for base in ("wirelink_irq", "wirelink_dma"):
+            a, b = files[base], files[base + "_session"]
+            self.assertIn("schema/bench.wl", a)
+            self.assertIn("schema/bench_session.wl", b)
+            self.assertNotIn("schema/bench.wl", b)
+            self.assertGreater(b["firmware/src/impl_wirelink.c"], a["firmware/src/impl_wirelink.c"])
+            self.assertIn(f"firmware/conf/{base}_session.conf", b)
+        rdp = files["libcsp_rdp"]
+        self.assertGreater(rdp["firmware/conf/libcsp_rdp.conf"], 0)
+        self.assertIn("impls/common/csp_rdp_server.h", rdp)
+        self.assertNotIn("impls/common/csp_rdp_server.h", files["libcsp"])
+        self.assertNotIn("impls/libcsp_rdp/client_loop.h", rdp)  # POSIX host only
+        csp = "firmware/src/impl_libcsp.c"
+        usb_rdp = metrics.metric_row("usb", "libcsp_rdp_cdc", "esp32s3")
+        server_only = next(f["sloc"] for f in usb_rdp["files"] if f["path"] == csp)
+        self.assertGreater(rdp[csp], server_only)
 
     def test_file_breakdown_and_board_selection(self):
         data = metrics.collect_code_metrics("all", board="mcxn947")
@@ -191,7 +214,8 @@ class CodeMetricsTest(unittest.TestCase):
                             expected.add("firmware/overlays/wirelink_usb_bulk.overlay")
                         self.assertEqual(overlays, expected)
                     elif suite["suite"] == "uart":
-                        expected = {"wirelink_irq": "uart_irq", "wirelink_dma": "uart_dma"}.get(row["impl"])
+                        base = row["impl"].removesuffix("_session")
+                        expected = {"wirelink_irq": "uart_irq", "wirelink_dma": "uart_dma"}.get(base)
                         self.assertEqual(overlays, {f"firmware/overlays/{expected}.overlay"} if expected else set())
 
 

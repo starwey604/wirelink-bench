@@ -1,15 +1,22 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#if defined(CONFIG_WLB_FW_IMPL_WIRELINK_IRQ_SESSION) || defined(CONFIG_WLB_FW_IMPL_WIRELINK_DMA_SESSION)
+#define WLB_WIRELINK_SESSION 1
+#include "bench_session.h"
+#define WL_IMPL_SUFFIX "_session"
+#else
 #include "bench.h"
+#define WL_IMPL_SUFFIX ""
+#endif
 #include "fault.h"
 #include <wirelink/zephyr.h>
 
 #include <string.h>
 
-#if defined(CONFIG_WLB_FW_IMPL_WIRELINK_DMA)
-#define WL_IMPL_NAME "wirelink_dma"
+#if defined(CONFIG_WLB_FW_IMPL_WIRELINK_DMA) || defined(CONFIG_WLB_FW_IMPL_WIRELINK_DMA_SESSION)
+#define WL_IMPL_NAME "wirelink_dma" WL_IMPL_SUFFIX
 #define WL_TRANSPORT_NAME "uart_dma"
 #else
-#define WL_IMPL_NAME "wirelink_irq"
+#define WL_IMPL_NAME "wirelink_irq" WL_IMPL_SUFFIX
 #define WL_TRANSPORT_NAME "uart_irq"
 #endif
 
@@ -41,6 +48,14 @@ static wl_packet_submit_t fault_submit(void *user, const uint8_t *bytes, size_t 
   /* A retry would advance the deterministic injection clock twice. */
   return r == WL_PACKET_BUSY ? WL_PACKET_FAILED : r;
 }
+
+#ifdef WLB_WIRELINK_SESSION
+void server_on_session_close(server_node_t *self, uint32_t peer_session, wl_session_close_reason_t reason) {
+  (void)self;
+  (void)peer_session;
+  (void)reason;
+}
+#endif
 
 int32_t server_on_add(server_node_t *self, const add_request_t *request, add_response_t *response) {
   (void)self;
@@ -123,33 +138,6 @@ static int wl_publish(uint32_t seq, uint64_t t_ns, const uint8_t *data, size_t l
 }
 #endif
 
-static int wl_open(const struct device *uart, uint32_t baud, wlb_kind_t kind) {
-  (void)uart;
-  (void)baud;
-  (void)kind;
-  g_corrupt_frames = 0U;
-  g_step_io_error = false;
-  g_tx_busy = 0U;
-
-  wl_transport_t *transport = wl_zephyr_transport_dt(g_transport);
-  if (transport == NULL) return -1;
-
-#if defined(CONFIG_WLB_FW_ROLE_SERVER)
-  const wl_err_t err = server_bind(&g_node, transport);
-  if (err == WL_OK && wlb_fault_active()) {
-    physical_submit = g_node.node.stream->config.physical_submit;
-    g_node.node.stream->config.physical_submit = fault_submit;
-  }
-#else
-  const wl_err_t err = client_bind(&g_node, transport);
-#endif
-  return err == WL_OK ? 0 : -1;
-}
-
-static void wl_close(void) {
-  (void)wl_zephyr_node_close(&g_node.node, 500U);
-}
-
 static int wl_poll(int timeout_ms) {
   const wl_err_t err = wl_zephyr_node_poll(&g_node.node, timeout_ms > 0 ? (uint32_t)timeout_ms : 0U);
   if (wl_err_is_recoverable_frame(err)) {
@@ -160,8 +148,71 @@ static int wl_poll(int timeout_ms) {
   return err == WL_OK ? 0 : -1;
 }
 
+#ifdef WLB_WIRELINK_SESSION
+static int wait_for_session(uint8_t state, uint32_t timeout_ms) {
+  const uint32_t start = wlb_now_ms();
+  while (wl_node_session_state(&g_node.node) != state) {
+    if (wlb_now_ms() - start >= timeout_ms || wl_poll(1) < 0) return -1;
+  }
+  return 0;
+}
+#endif
+
+static int wl_open(const struct device *uart, uint32_t baud, wlb_kind_t kind) {
+  (void)uart;
+  (void)baud;
+  wl_transport_t *transport = wl_zephyr_transport_dt(g_transport);
+  if (transport == NULL) return -1;
+
+#if defined(CONFIG_WLB_FW_ROLE_SERVER)
+  if (server_bind(&g_node, transport) != WL_OK) return -1;
+#elif defined(WLB_WIRELINK_SESSION)
+  const uint32_t instance = (uint32_t)k_cycle_get_32() | 1U;
+  if (client_bind_instance(&g_node, instance, transport) != WL_OK) return -1;
+#else
+  if (client_bind(&g_node, transport) != WL_OK) return -1;
+#endif
+
+#ifdef WLB_WIRELINK_SESSION
+  /* The role started first must be free to print READY and poll. Its peer
+   * completes setup here, before timing RPCs or editing S8 sample frames. */
+#if defined(CONFIG_WLB_FW_ROLE_SERVER)
+  const bool wait = kind == WLB_TELEMETRY;
+#else
+  const bool wait = kind != WLB_TELEMETRY;
+#endif
+  if (wait && wait_for_session(WL_SESSION_ACTIVE, wlb_timeout_ms()) < 0) {
+    (void)wl_zephyr_node_close(&g_node.node, 500U);
+    return -1;
+  }
+#else
+  (void)kind;
+#endif
+
+  g_corrupt_frames = 0U;
+  g_step_io_error = false;
+  g_tx_busy = 0U;
+#if defined(CONFIG_WLB_FW_ROLE_SERVER)
+  if (wlb_fault_active()) {
+    physical_submit = g_node.node.stream->config.physical_submit;
+    g_node.node.stream->config.physical_submit = fault_submit;
+  }
+#endif
+  return 0;
+}
+
+static void wl_close(void) {
+#if defined(WLB_WIRELINK_SESSION) && !defined(CONFIG_WLB_FW_ROLE_SERVER)
+  if (wl_node_session_state(&g_node.node) == WL_SESSION_ACTIVE) {
+    (void)wl_node_session_close(&g_node.node);
+    (void)wait_for_session(WL_SESSION_IDLE, 30U);
+  }
+#endif
+  (void)wl_zephyr_node_close(&g_node.node, 500U);
+}
+
 static void wl_extra(wlb_fw_extra_stats_t *out) {
-#if defined(CONFIG_WLB_FW_IMPL_WIRELINK_DMA)
+#if defined(CONFIG_WLB_FW_IMPL_WIRELINK_DMA) || defined(CONFIG_WLB_FW_IMPL_WIRELINK_DMA_SESSION)
   wl_zephyr_uart_dma_stats_t st = {0};
   wl_zephyr_uart_dma_get_stats(&g_transport.adapter, &st);
   *out = (wlb_fw_extra_stats_t){
